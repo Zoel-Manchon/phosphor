@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Windows/WSL metadata junk
+*Zone.Identifier

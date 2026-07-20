@@ -1,0 +1,5 @@
+# WSL2 sin passthrough de GPU: renderizado por software (llvmpipe).
+# Elimina los errores MESA/ZINK y las libEGL warnings quedan reducidas a ruido inofensivo.
+[env]
+LIBGL_ALWAYS_SOFTWARE = "1"
+GALLIUM_DRIVER = "llvmpipe"
