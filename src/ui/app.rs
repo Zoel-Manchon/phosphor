@@ -8,7 +8,16 @@ use crate::ui::theme;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Resultado de intentar cargar un baseline persistido.
+enum BaselineLoad {
+    Loaded(Baseline),
+    Tampered,
+    KeyRequired,
+    Absent,
+}
+
 pub struct HashguardApp {
+    tamper_alert: bool,
     root: Option<PathBuf>,
     path_input: String,
     reference: Option<Baseline>,
@@ -28,6 +37,7 @@ impl Default for HashguardApp {
     fn default() -> Self {
         let ignore = IgnoreSet::default();
         Self {
+            tamper_alert: false,
             root: None,
             path_input: String::new(),
             reference: None,
@@ -52,32 +62,50 @@ impl HashguardApp {
     }
 
     fn set_root(&mut self, dir: PathBuf) {
-        let store = dir.join(BASELINE_FILENAME);
-        self.reference = self.load_signed(&store);
-        self.status = match &self.reference {
-            Some(r) => format!("baseline loaded · {} files", r.entries.len()),
-            None => "no baseline yet — anchor one".into(),
-        };
-        self.root = Some(dir);
-        self.findings.clear();
-        self.verified_once = false;
-        self.stop_watching();
-    }
+            let store = dir.join(BASELINE_FILENAME);
+            self.tamper_alert = false;
+            (self.reference, self.status) = match self.load_signed(&store) {
+                BaselineLoad::Loaded(reference) => {
+                    let status = format!("baseline loaded · {} files", reference.entries.len());
+                    (Some(reference), status)
+                }
+                BaselineLoad::Tampered => {
+                    self.tamper_alert = true;
+                    (None, "⚠ SIGNATURE INVALID — baseline was tampered with (or wrong key)".into())
+                }
+                BaselineLoad::KeyRequired => {
+                    (None, "signed baseline found — enter the HMAC key and re-select".into())
+                }
+                BaselineLoad::Absent => (None, "no baseline yet — anchor one".into()),
+            };
+            self.root = Some(dir);
+            self.findings.clear();
+            self.verified_once = false;
+            self.stop_watching();
+        }
 
-    fn load_signed(&self, store: &Path) -> Option<Baseline> {
-        let text = std::fs::read_to_string(store).ok()?;
+fn load_signed(&self, store: &Path) -> BaselineLoad {
+        let Ok(text) = std::fs::read_to_string(store) else {
+            return BaselineLoad::Absent;
+        };
         // ¿Es un baseline firmado? Intentamos el envoltorio primero.
         if let Ok(signed) = serde_json::from_str::<SignedBaseline>(&text) {
             if self.key.is_empty() {
-                return None; // firmado pero no hay clave: se pedirá
+                return BaselineLoad::KeyRequired;
             }
             if !verify(&signed.payload, self.key.as_bytes(), &signed.hmac) {
-                return None; // firma inválida
+                return BaselineLoad::Tampered;
             }
-            return serde_json::from_str(&signed.payload).ok();
+            return match serde_json::from_str(&signed.payload) {
+                Ok(baseline) => BaselineLoad::Loaded(baseline),
+                Err(_) => BaselineLoad::Tampered,
+            };
         }
         // Baseline plano (sin firma)
-        serde_json::from_str(&text).ok()
+        match Baseline::load(store) {
+            Ok(baseline) => BaselineLoad::Loaded(baseline),
+            Err(_) => BaselineLoad::Absent,
+        }
     }
 
     fn anchor_baseline(&mut self, root: &Path) {
@@ -201,6 +229,26 @@ impl eframe::App for HashguardApp {
 
         // ── Header ──
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            if self.tamper_alert {
+                egui::Frame::none()
+                    .fill(theme::MODIFIED.gamma_multiply(0.15))
+                    .stroke(egui::Stroke::new(1.5_f32, theme::MODIFIED))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("⚠ BASELINE SIGNATURE INVALID")
+                                .color(theme::MODIFIED)
+                                .size(18.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new("The baseline file was modified outside phosphor, or the key is wrong. Re-anchor to trust the current state — or investigate first.")
+                                .color(theme::TEXT),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("◆ PHOSPHOR").color(theme::ACCENT).size(22.0).strong());
