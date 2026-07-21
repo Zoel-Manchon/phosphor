@@ -8,7 +8,7 @@ by design.
 > The phosphor is what makes the signal visible on a CRT. This one makes
 > tampering visible on your filesystem. Don't trust it — verify it.
 
-![demo](docs/demo.png)
+![demo](docs/demo.gif)
 
 ## What it does
 
