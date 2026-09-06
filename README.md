@@ -1,5 +1,11 @@
 # ◆ phosphor
 
+![Rust](https://img.shields.io/badge/Rust-CE422B?style=flat-square&logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/egui-6E7681?style=flat-square)
+![baseline SHA-256](https://img.shields.io/badge/baseline-SHA--256-E8B339?style=flat-square)
+![signed HMAC](https://img.shields.io/badge/signed-HMAC-1F2A37?style=flat-square)
+![export JSON / CEF](https://img.shields.io/badge/export-JSON_/_CEF-1F2A37?style=flat-square)
+
 A desktop **file integrity monitor** (FIM) written in Rust — anchor a SHA-256
 baseline of a folder, then watch it in real time and see any modification,
 addition or deletion the moment it happens. Amber-CRT interface, tamper-evident
