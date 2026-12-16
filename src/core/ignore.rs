@@ -2,34 +2,44 @@
 //! - un nombre suelto (`target`, `node_modules`) excluye cualquier componente
 //!   de ruta que coincida exactamente,
 //! - un patrón con `*` hace glob sobre el nombre de archivo (`*.log`, `*.tmp`).
+//!
 //! No pretende ser gitignore completo — cubre el 90% de casos reales.
 
-#[derive(Debug, Clone)]
+use std::ffi::OsStr;
+use std::path::Path;
+
+/// Exclusiones por defecto: artefactos de compilación, dependencias y ruido.
+pub const DEFAULT_PATTERNS: [&str; 5] = ["target", "node_modules", ".git", "*.log", "*.tmp"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoreSet {
     patterns: Vec<String>,
 }
 
 impl Default for IgnoreSet {
     fn default() -> Self {
-        Self {
-            patterns: ["target", "node_modules", ".git", "*.log", "*.tmp"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        }
+        Self::from_patterns(DEFAULT_PATTERNS.iter().map(ToString::to_string).collect())
     }
 }
 
 impl IgnoreSet {
     /// Construye desde texto multilínea (una regla por línea, `#` = comentario).
     pub fn from_text(text: &str) -> Self {
-        let patterns = text
-            .lines()
-            .map(str::trim)
+        Self::from_patterns(text.lines().map(String::from).collect())
+    }
+
+    /// Construye desde una lista de reglas, descartando vacías y comentarios.
+    pub fn from_patterns(patterns: Vec<String>) -> Self {
+        let patterns = patterns
+            .into_iter()
+            .map(|line| line.trim().to_string())
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(String::from)
             .collect();
         Self { patterns }
+    }
+
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
     }
 
     pub fn to_text(&self) -> String {
@@ -38,23 +48,24 @@ impl IgnoreSet {
 
     /// ¿Debe ignorarse esta ruta relativa? Se comprueba cada componente
     /// (para excluir directorios enteros) y el nombre de archivo (para globs).
-    pub fn is_ignored(&self, relative: &std::path::Path) -> bool {
-        for pattern in &self.patterns {
+    pub fn is_ignored(&self, relative: &Path) -> bool {
+        let name = relative.file_name().and_then(OsStr::to_str);
+        self.patterns.iter().any(|pattern| {
             if pattern.contains('*') {
-                if let Some(name) = relative.file_name().and_then(|n| n.to_str()) {
-                    if glob_match(pattern, name) {
-                        return true;
-                    }
-                }
+                name.is_some_and(|name| glob_match(pattern, name))
             } else {
-                for component in relative.components() {
-                    if component.as_os_str() == pattern.as_str() {
-                        return true;
-                    }
-                }
+                relative.components().any(|component| component.as_os_str() == pattern.as_str())
             }
-        }
-        false
+        })
+    }
+
+    /// ¿Se puede podar un directorio con este nombre sin descender en él?
+    /// Solo por nombre exacto: es justo el caso en que `is_ignored` excluiría
+    /// todo lo que contiene, así que podar no cambia el resultado.
+    pub fn prunes_dir(&self, name: &OsStr) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| !pattern.contains('*') && name == pattern.as_str())
     }
 }
 
@@ -66,7 +77,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut star, mut mark) = (None, 0);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -90,7 +101,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn ignores_directory_component() {
@@ -114,5 +124,19 @@ mod tests {
         assert!(glob_match("cache*", "cache_2024"));
         assert!(glob_match("*", "anything"));
         assert!(!glob_match("*.log", "x.txt"));
+    }
+
+    #[test]
+    fn comments_and_blank_lines_are_dropped() {
+        let set = IgnoreSet::from_text("# build output\n\n  target  \n");
+        assert_eq!(set.patterns(), ["target".to_string()]);
+    }
+
+    #[test]
+    fn prunes_only_exact_directory_names() {
+        let set = IgnoreSet::from_text("node_modules\ncache*");
+        assert!(set.prunes_dir(OsStr::new("node_modules")));
+        assert!(!set.prunes_dir(OsStr::new("cache_dir")));
+        assert!(!set.prunes_dir(OsStr::new("src")));
     }
 }

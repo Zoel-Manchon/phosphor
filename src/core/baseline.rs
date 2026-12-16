@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -15,19 +15,67 @@ use super::BASELINE_FILENAME;
 pub struct Baseline {
     pub root: PathBuf,
     pub entries: BTreeMap<PathBuf, String>,
+    /// Patrones de exclusión vigentes al anclar. Se guardan con el baseline
+    /// para que las verificaciones posteriores usen exactamente las mismas
+    /// reglas (y, si está firmado, para que la firma también las cubra: un
+    /// atacante no puede añadir `*` a la lista sin invalidarla).
+    /// `None` en baselines escritos por versiones anteriores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<Vec<String>>,
 }
+
+/// Algo que el escaneo no pudo leer (permisos, archivo bloqueado…).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreadable {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// Resultado de recorrer una carpeta: la instantánea más lo que no se pudo leer.
+/// Un archivo ilegible no aborta el escaneo entero; se informa aparte.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scan {
+    pub baseline: Baseline,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// Prefijo del "hash" de un enlace simbólico: se registra su destino, no su
+/// contenido, para que cambiar un archivo por un enlace (o añadir uno) se vea.
+const SYMLINK_PREFIX: &str = "symlink:";
 
 impl Baseline {
     /// Recorre `root` y hashea cada archivo regular, saltándose el propio
-    /// baseline y todo lo que case con `ignore`.
-    pub fn scan(root: &Path, ignore: &IgnoreSet) -> io::Result<Self> {
+    /// baseline y todo lo que case con `ignore`. Solo falla si `root` mismo
+    /// no se puede leer.
+    pub fn scan(root: &Path, ignore: &IgnoreSet) -> io::Result<Scan> {
         let mut entries = BTreeMap::new();
+        let mut unreadable = Vec::new();
+        let own_store = Path::new(BASELINE_FILENAME);
 
-        for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if entry.file_name() == BASELINE_FILENAME {
+        // Los directorios excluidos por nombre se podan sin descender en ellos:
+        // recorrer todo `node_modules` para luego descartarlo era tiempo perdido.
+        let walker = WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|entry| entry.depth() == 0 || !(entry.file_type().is_dir() && ignore.prunes_dir(entry.file_name())));
+
+        for item in walker {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(error) if error.depth() == 0 => return Err(io::Error::other(error)),
+                Err(error) => {
+                    let path = error
+                        .path()
+                        .and_then(|p| p.strip_prefix(root).ok())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("(unknown)"));
+                    let reason = error.io_error().map_or_else(|| error.to_string(), ToString::to_string);
+                    unreadable.push(Unreadable { path, reason });
+                    continue;
+                }
+            };
+
+            let file_type = entry.file_type();
+            if !file_type.is_file() && !file_type.is_symlink() {
                 continue;
             }
             let relative = entry
@@ -36,39 +84,55 @@ impl Baseline {
                 .expect("walkdir yields paths under root")
                 .to_path_buf();
 
-            if ignore.is_ignored(&relative) {
+            // Solo el baseline de la raíz es nuestro. Un archivo con el mismo
+            // nombre en cualquier otra carpeta es contenido normal y se vigila:
+            // si no, sería un escondite perfecto.
+            if relative == own_store || ignore.is_ignored(&relative) {
                 continue;
             }
-            entries.insert(relative, hash_file(entry.path())?);
+
+            let digest = if file_type.is_symlink() {
+                std::fs::read_link(entry.path()).map(|target| format!("{SYMLINK_PREFIX}{}", target.display()))
+            } else {
+                hash_file(entry.path())
+            };
+            match digest {
+                Ok(digest) => {
+                    entries.insert(relative, digest);
+                }
+                Err(error) => unreadable.push(Unreadable { path: relative, reason: error.to_string() }),
+            }
         }
 
-        Ok(Self {
-            root: root.to_path_buf(),
-            entries,
+        Ok(Scan {
+            baseline: Self {
+                root: root.to_path_buf(),
+                entries,
+                ignore: Some(ignore.patterns().to_vec()),
+            },
+            unreadable,
         })
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)
-    }
-
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let json = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&json)?)
+    /// Las reglas de exclusión con las que se ancló este baseline, o `fallback`
+    /// si es de una versión que no las guardaba.
+    pub fn ignore_set(&self, fallback: &IgnoreSet) -> IgnoreSet {
+        match &self.ignore {
+            Some(patterns) => IgnoreSet::from_patterns(patterns.clone()),
+            None => fallback.clone(),
+        }
     }
 }
 
 /// SHA-256 en streaming: buffer de 64 KiB, memoria constante
 /// aunque el archivo pese gigas.
 pub fn hash_file(path: &Path) -> io::Result<String> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    let mut buffer = vec![0u8; 64 * 1024];
 
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -79,12 +143,12 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hashguard_test_{name}_{}", std::process::id()));
+    pub(crate) fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("phosphor_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -107,11 +171,12 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/b.txt"), b"bbb").unwrap();
 
-        let baseline = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
 
-        assert_eq!(baseline.entries.len(), 2);
-        assert!(baseline.entries.contains_key(Path::new("a.txt")));
-        assert!(baseline.entries.contains_key(Path::new("sub/b.txt")));
+        assert_eq!(scan.baseline.entries.len(), 2);
+        assert!(scan.baseline.entries.contains_key(Path::new("a.txt")));
+        assert!(scan.baseline.entries.contains_key(&Path::new("sub").join("b.txt")));
+        assert!(scan.unreadable.is_empty());
     }
 
     #[test]
@@ -122,20 +187,45 @@ mod tests {
         fs::create_dir_all(dir.join("target")).unwrap();
         fs::write(dir.join("target/junk.o"), b"x").unwrap();
 
-        let baseline = Baseline::scan(&dir, &IgnoreSet::from_text("target")).unwrap();
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("target")).unwrap();
 
-        assert_eq!(baseline.entries.len(), 1);
-        assert!(baseline.entries.contains_key(Path::new("real.txt")));
+        assert_eq!(scan.baseline.entries.len(), 1);
+        assert!(scan.baseline.entries.contains_key(Path::new("real.txt")));
     }
 
     #[test]
-    fn save_and_load_roundtrip() {
-        let dir = temp_dir("roundtrip");
-        fs::write(dir.join("f.txt"), b"data").unwrap();
-        let baseline = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
+    fn nested_baseline_name_is_not_a_hiding_place() {
+        let dir = temp_dir("nested_store");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join(BASELINE_FILENAME), b"payload").unwrap();
 
-        let store = dir.join("baseline.json");
-        baseline.save(&store).unwrap();
-        assert_eq!(Baseline::load(&store).unwrap(), baseline);
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
+
+        assert!(scan.baseline.entries.contains_key(&Path::new("sub").join(BASELINE_FILENAME)));
+    }
+
+    #[test]
+    fn scan_records_the_rules_it_used() {
+        let dir = temp_dir("rules");
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("*.log\ncache")).unwrap();
+        assert_eq!(scan.baseline.ignore, Some(vec!["*.log".to_string(), "cache".to_string()]));
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let dir = temp_dir("missing").join("does-not-exist");
+        assert!(Baseline::scan(&dir, &IgnoreSet::from_text("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_recorded_by_target() {
+        let dir = temp_dir("symlink");
+        fs::write(dir.join("real.txt"), b"data").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.join("link")).unwrap();
+
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
+
+        assert_eq!(scan.baseline.entries.get(Path::new("link")).map(String::as_str), Some("symlink:real.txt"));
     }
 }

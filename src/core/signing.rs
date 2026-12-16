@@ -1,7 +1,7 @@
 //! Baseline firmado con HMAC-SHA256: "¿quién vigila al vigilante?".
 //!
 //! Sin firma, un atacante que modifica un archivo también puede reescribir
-//! `.hashguard.json` para que el nuevo estado parezca legítimo. Con HMAC, el
+//! `.phosphor.json` para que el nuevo estado parezca legítimo. Con HMAC, el
 //! archivo lleva un tag calculado sobre su contenido con una clave secreta;
 //! sin la clave no se puede forjar un baseline válido. La clave la aporta el
 //! operador (passphrase), nunca se guarda junto al baseline.
@@ -18,31 +18,45 @@ pub struct SignedBaseline {
     pub hmac: String,    // HMAC-SHA256(payload) en hex
 }
 
-/// Calcula el tag HMAC-SHA256 de `payload` con `key`.
-pub fn sign(payload: &str, key: &[u8]) -> String {
+fn mac_for(payload: &str, key: &[u8]) -> HmacSha256 {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(payload.as_bytes());
-    let bytes = mac.finalize().into_bytes();
+    mac
+}
+
+/// Calcula el tag HMAC-SHA256 de `payload` con `key`.
+pub fn sign(payload: &str, key: &[u8]) -> String {
+    let bytes = mac_for(payload, key).finalize().into_bytes();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Verifica en tiempo constante que `tag` corresponde a `payload` bajo `key`.
 pub fn verify(payload: &str, key: &[u8], tag: &str) -> bool {
-    let expected = decode_hex(tag);
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(payload.as_bytes());
+    let Some(expected) = decode_hex(tag) else {
+        return false;
+    };
     // verify_slice hace comparación en tiempo constante — no filtra por timing.
-    matches!(&expected, Some(bytes) if mac.verify_slice(bytes).is_ok())
+    mac_for(payload, key).verify_slice(&expected).is_ok()
 }
 
+/// Decodifica hex trabajando sobre bytes, no sobre `&str`: el tag viene de un
+/// archivo que controla el atacante, y cortar un `&str` por la mitad de un
+/// carácter multibyte haría entrar en pánico a la app (y apagaría el monitor).
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
         .collect()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte).to_digit(16).map(|d| d as u8)
 }
 
 #[cfg(test)]
@@ -52,6 +66,12 @@ mod tests {
     #[test]
     fn sign_then_verify_roundtrips() {
         let tag = sign("hello", b"secret");
+        assert!(verify("hello", b"secret", &tag));
+    }
+
+    #[test]
+    fn uppercase_tag_still_verifies() {
+        let tag = sign("hello", b"secret").to_uppercase();
         assert!(verify("hello", b"secret", &tag));
     }
 
@@ -70,5 +90,11 @@ mod tests {
     #[test]
     fn garbage_tag_fails() {
         assert!(!verify("hello", b"secret", "not-hex-zz"));
+    }
+
+    #[test]
+    fn multibyte_tag_fails_without_panicking() {
+        // "aéb" mide 4 bytes: par, pero partir en el byte 2 corta la "é".
+        assert!(!verify("hello", b"secret", "aéb"));
     }
 }

@@ -1,8 +1,9 @@
 //! Vigilancia del filesystem en tiempo real.
 //!
 //! El watcher corre en su propio hilo (dentro de `notify`) y, cuando el SO
-//! reporta cambios en la carpeta vigilada, envía una señal por un canal mpsc.
-//! La UI escucha ese canal sin bloquearse y re-verifica cuando llega algo.
+//! reporta cambios en la carpeta vigilada, envía una señal por un canal mpsc
+//! y avisa a quien escucha (la UI se despierta al momento, sin sondear).
+//! La UI drena ese canal sin bloquearse y re-verifica cuando llega algo.
 //! Así el core (hashing/diff) sigue siendo síncrono y testeable; la
 //! concurrencia vive aislada aquí.
 
@@ -18,18 +19,19 @@ pub struct FsWatcher {
 }
 
 impl FsWatcher {
-    /// Empieza a vigilar `root` de forma recursiva.
-    pub fn start(root: &Path) -> notify::Result<Self> {
+    /// Empieza a vigilar `root` de forma recursiva. `wake` se llama desde el
+    /// hilo de `notify` en cada evento relevante.
+    pub fn start(root: &Path, wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
         let (tx, rx) = channel();
 
-        // notify llama a este closure desde su propio hilo en cada evento.
         // Colapsamos cualquier evento a una simple señal "algo cambió":
         // no nos importa el detalle, re-verificaremos la carpeta entera.
-        let mut watcher = notify::recommended_watcher(move |result| {
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             if let Ok(event) = result {
                 if is_relevant(&event) {
                     // Si el receptor ya no existe (UI cerrada), ignoramos el error.
                     let _ = tx.send(());
+                    wake();
                 }
             }
         })?;
@@ -51,6 +53,7 @@ impl FsWatcher {
 }
 
 /// Filtra ruido: solo nos interesan creaciones, modificaciones y borrados.
+/// Las lecturas (`Access`) se descartan, así que hashear no se dispara a sí mismo.
 fn is_relevant(event: &notify::Event) -> bool {
     use notify::EventKind;
     matches!(

@@ -16,18 +16,20 @@ fn load_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    let folder = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([880.0, 640.0])
-            .with_min_inner_size([560.0, 420.0])
+            .with_inner_size([1040.0, 760.0])
+            .with_min_inner_size([640.0, 560.0])
             .with_title("phosphor")
             .with_icon(load_icon()),
+        centered: true,
         ..Default::default()
     };
 
     eframe::run_native(
         "phosphor",
         options,
-        Box::new(|cc| Ok(Box::new(ui::app::HashguardApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(ui::app::PhosphorApp::new(cc, folder)))),
     )
 }

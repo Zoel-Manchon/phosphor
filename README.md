@@ -2,7 +2,7 @@
 
 ![Rust](https://img.shields.io/badge/Rust-CE422B?style=flat-square&logo=rust&logoColor=white)
 ![egui](https://img.shields.io/badge/egui-6E7681?style=flat-square)
-![baseline SHA-256](https://img.shields.io/badge/baseline-SHA--256-E8B339?style=flat-square)
+![baseline SHA-256](https://img.shields.io/badge/baseline-SHA--256-1E6B53?style=flat-square)
 ![signed HMAC](https://img.shields.io/badge/signed-HMAC-1F2A37?style=flat-square)
 ![export JSON / CEF](https://img.shields.io/badge/export-JSON_/_CEF-1F2A37?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-2A3340?style=flat-square)
@@ -21,12 +21,12 @@ baseline too.**
 
 |  |  |
 | --- | --- |
-| **What it is** | Anchor a SHA-256 baseline of a folder, then watch it in real time. Any modification, addition or deletion shows the moment it happens. Amber-CRT interface. |
+| **What it is** | Anchor a SHA-256 baseline of a folder, then watch it in real time. Any modification, addition or deletion shows the moment it happens. Light and dark themes, keyboard- and screen-reader-friendly. |
 | **The one idea** | A file integrity monitor whose own record can be rewritten is theatre. With a key set, `.phosphor.json` is signed with HMAC-SHA256 and verified in constant time — an attacker who edits a file **and** rewrites the baseline still cannot forge the signature. *Quis custodiet ipsos custodes.* |
 | **Why hashes, not timestamps** | Modification times lie. They are forgeable, `cp -p` preserves them, and an attacker can reset them. A content hash cannot be talked out of it: change one byte, the digest changes. |
 | **Built with** | Rust · eframe/egui · sha2 · hmac · walkdir · notify · notify-rust · serde |
-| **Size** | **16 tests**, the whole core unit-tested with no UI |
-| **Run it** | `cargo run --release` |
+| **Size** | **36 tests**, the whole core unit-tested with no UI |
+| **Run it** | `cargo run --release`, or `cargo run --release -- <folder>` to open a folder straight away |
 
 **Contents** — [What it does](#what-it-does) · [Architecture](#architecture) ·
 [Detection and signing](#detection-and-signing) · [Features](#features) ·
@@ -40,8 +40,10 @@ baseline too.**
    persists that snapshot (`.phosphor.json`) as the trusted baseline.
 2. **Watch** — a background thread subscribes to filesystem events; the instant a file
    changes, phosphor re-verifies and the finding appears. No polling.
-3. **Report** — every deviation is classified and colour-coded: **✗ modified**,
-   **+ added**, **− deleted**. A green **✔ INTEGRITY OK** when the tree matches.
+3. **Report** — every deviation is listed with its kind written out, an icon and a
+   colour: **modified**, **added**, **deleted**, or **unreadable** when phosphor could
+   not read a file at all. A seal at the top shows the verdict at a glance: whole when
+   the tree matches, broken with the number of changes when it doesn't.
 
 ---
 
@@ -49,14 +51,17 @@ baseline too.**
 
 ```mermaid
 flowchart TB
-    subgraph UI["ui/ — presentation, egui amber-CRT"]
+    subgraph UI["ui/ — presentation, egui"]
         APP["PhosphorApp<br/>immediate-mode state"]
-        THEME["theme"]
+        THEME["theme<br/>light and dark palettes"]
+        WID["widgets<br/>seal · buttons · chips"]
     end
     subgraph CORE["core/ — domain, zero UI dependencies"]
-        BASE["baseline<br/>scan · hash · persist"]
+        BASE["baseline<br/>scan · hash"]
+        STORE["store<br/>load · verify · atomic save"]
         INT["integrity<br/>diff → findings"]
         WATCH["watcher<br/>fs events → mpsc"]
+        TASK["task<br/>scans off the UI thread"]
         IGN["ignore<br/>gitignore-style globs"]
         SIGN["signing<br/>HMAC-SHA256"]
         REP["report<br/>JSON / CEF export"]
@@ -65,8 +70,9 @@ flowchart TB
     DISK[(".phosphor.json<br/>signed baseline")]
     SIEM[("SIEM<br/>JSON / CEF")]
 
-    APP --> BASE & INT & WATCH & IGN & SIGN & REP & THEME
-    BASE <--> DISK
+    APP --> BASE & STORE & INT & WATCH & TASK & REP & THEME & WID
+    STORE <--> DISK
+    STORE -.uses.-> SIGN
     SIGN -.signs and verifies.-> DISK
     WATCH -.subscribes.-> OS
     OS -.events.-> WATCH
@@ -80,10 +86,11 @@ flowchart TB
 The **core** is pure and synchronous — hashing, diffing, ignore matching, HMAC and
 export are each unit-tested in isolation with no UI in sight.
 
-The **watcher** is where all the concurrency is confined: `notify` runs an OS thread and
-pushes signals down an `mpsc` channel that the UI drains each frame, never blocking. No
-shared-memory locks and no data races, guaranteed at compile time rather than by
-review.
+Concurrency is confined to two places. The **watcher**: `notify` runs an OS thread,
+pushes signals down an `mpsc` channel and wakes the UI, which drains it without blocking.
+And the **task**: scans and hashing run on a worker thread, so a large folder never
+freezes the window. No shared-memory locks and no data races, guaranteed at compile
+time rather than by review.
 
 ---
 
@@ -109,12 +116,19 @@ sequenceDiagram
     W-->>UI: signal (mpsc)
     UI->>C: re-scan and diff against the baseline
     C-->>UI: findings
-    UI-->>Op: ✗ MODIFIED + desktop notification
+    UI-->>Op: modified finding + desktop notification
     Note over D: the attacker cannot forge a new baseline:<br/>no key, no valid signature
 ```
 
 Without the key, the best an attacker can do is invalidate the signature — which is
-itself the alarm.
+itself the alarm. The quieter moves are covered too:
+
+- **Stripping the signature.** An unsigned `.phosphor.json` opened with a key set is
+  flagged, not silently trusted.
+- **Rewriting or deleting the baseline while guarding.** phosphor keeps the copy it
+  loaded, warns, and offers to write it back.
+- **Hiding behind an unreadable file.** A file or folder phosphor cannot read is
+  reported as unreadable, never as deleted and never skipped in silence.
 
 ---
 
@@ -123,11 +137,16 @@ itself the alarm.
 - **Anchor / verify / watch** — SHA-256 baseline, manual or real-time checks.
 - **Re-baseline** — accept the current state as the new trusted snapshot.
 - **Ignore patterns** — gitignore-style rules, editable in-app. Defaults skip `target`,
-  `node_modules`, `.git`, `*.log` and `*.tmp`.
-- **HMAC-signed baseline** — verified in constant time.
-- **Desktop alerts** — a native notification when changes are detected while guarding,
-  so it works unattended in the background.
-- **SIEM export** — findings as structured JSON or CEF (ArcSight) for a SOC pipeline.
+  `node_modules`, `.git`, `*.log` and `*.tmp`. The rules are saved with the baseline,
+  so a later check can't be weakened by editing them.
+- **HMAC-signed baseline** — verified in constant time, written atomically.
+- **Desktop alerts** — a native notification for each new change while guarding, so it
+  works unattended in the background.
+- **SIEM export** — findings as structured JSON or CEF (ArcSight) for a SOC pipeline,
+  with expected and actual hashes.
+- **Accessible interface** — light and dark themes with WCAG AA contrast, state never
+  shown by colour alone, visible keyboard focus, and labels for screen readers.
+  Shortcuts: `Ctrl+O` to choose a folder, `F5` to verify.
 
 Cross-platform: `notify` maps to inotify on Linux, FSEvents on macOS and
 ReadDirectoryChanges on Windows.
@@ -140,17 +159,20 @@ A native desktop app, best run on the host OS. See **BUILD_WINDOWS.md** for a na
 Windows build — fluid GPU rendering, native dialogs, and notifications that fire while
 minimised.
 
+Needs Rust 1.88 or later.
+
 ```bash
 cargo run --release
-cargo test                       # 16 passed
-cargo clippy -- -D warnings
+cargo run --release -- ~/site    # open a folder straight away
+cargo test                       # 36 passed
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---
 
 ## Status
 
-Everything above works: 16 tests green, the core unit-tested with no UI, and the
+Everything above works: 36 tests green, the core unit-tested with no UI, and the
 watcher, signing and export paths all in place.
 
 Still open:

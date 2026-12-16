@@ -2,6 +2,8 @@
 name = "phosphor"
 version = "0.1.0"
 edition = "2021"
+# is_multiple_of y slice::as_chunks (signing.rs) se estabilizaron en 1.87 y 1.88.
+rust-version = "1.88"
 description = "Desktop file integrity monitor — SHA-256 baselines, real-time tamper detection"
 
 [[bin]]
