@@ -131,6 +131,13 @@ pub struct PhosphorApp {
 
     status: Status,
     confirm: Option<Confirm>,
+    /// El botón que abrió el diálogo: al cerrarlo, el foco vuelve a él.
+    confirm_from: Option<Id>,
+    /// El botón "Exclusions" de la cabecera, para devolverle el foco al
+    /// cerrar el panel desde dentro.
+    exclusions_button: Option<Id>,
+    /// Control que recupera el foco al terminar este frame.
+    return_focus: Option<Id>,
     focus_key: bool,
 }
 
@@ -163,6 +170,9 @@ impl Default for PhosphorApp {
                 tone: Tone::Info,
             },
             confirm: None,
+            confirm_from: None,
+            exclusions_button: None,
+            return_focus: None,
             focus_key: false,
         }
     }
@@ -594,10 +604,22 @@ impl PhosphorApp {
         }
     }
 
+    fn open_confirm(&mut self, kind: Confirm, from: &egui::Response) {
+        self.confirm = Some(kind);
+        self.confirm_from = Some(from.id);
+    }
+
+    /// Cierra el diálogo y devuelve el foco al botón que lo abrió, para que
+    /// quien usa el teclado siga donde estaba.
+    fn close_confirm(&mut self) {
+        self.confirm = None;
+        self.return_focus = self.confirm_from.take();
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.confirm.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.confirm = None;
+                self.close_confirm();
             }
             return;
         }
@@ -629,7 +651,29 @@ impl PhosphorApp {
                 widgets::logo(ui, 28.0, p);
                 ui.label(RichText::new("phosphor").font(theme::bold(20.0)).color(p.ink));
                 ui.label(RichText::new("File integrity monitor").color(p.ink_soft));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+
+                // Alineados a la derecha pero añadidos de izquierda a derecha:
+                // con un layout right_to_left el orden de Tab saldría al revés
+                // de como se leen. Se empuja el grupo con el ancho que midió el
+                // frame anterior; si cambia, se repite el frame sin mostrarlo.
+                let width_id = ui.make_persistent_id("header_actions_width");
+                let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
+                ui.add_space((ui.available_width() - width).max(0.0));
+                let group = ui.horizontal(|ui| {
+                    let n = IgnoreSet::from_text(&self.exclusions).patterns().len();
+                    let exclusions = ui
+                        .add(
+                            egui::Button::new(RichText::new(format!("Exclusions ({n})")).color(p.ink))
+                                .selected(self.show_exclusions)
+                                .min_size(vec2(0.0, 40.0)),
+                        )
+                        .on_hover_text("Choose which files and folders the baseline leaves out");
+                    widgets::focus_ring(ui, &exclusions, p);
+                    self.exclusions_button = Some(exclusions.id);
+                    if exclusions.clicked() {
+                        self.show_exclusions = !self.show_exclusions;
+                    }
+
                     let dark = ctx.theme() == Theme::Dark;
                     let (icon, label) = if dark { ("☀", "Switch to light theme") } else { ("🌙", "Switch to dark theme") };
                     let toggle = ui
@@ -640,20 +684,12 @@ impl PhosphorApp {
                     if toggle.clicked() {
                         ctx.set_theme(if dark { Theme::Light } else { Theme::Dark });
                     }
-
-                    let n = IgnoreSet::from_text(&self.exclusions).patterns().len();
-                    let exclusions = ui
-                        .add(
-                            egui::Button::new(RichText::new(format!("Exclusions ({n})")).color(p.ink))
-                                .selected(self.show_exclusions)
-                                .min_size(vec2(0.0, 40.0)),
-                        )
-                        .on_hover_text("Choose which files and folders the baseline leaves out");
-                    widgets::focus_ring(ui, &exclusions, p);
-                    if exclusions.clicked() {
-                        self.show_exclusions = !self.show_exclusions;
-                    }
                 });
+                let measured = group.response.rect.width();
+                if (measured - width).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(width_id, measured));
+                    ui.ctx().request_discard("header actions width");
+                }
             });
             ui.add_space(10.0);
             if ui.available_width() >= 760.0 {
@@ -750,6 +786,8 @@ impl PhosphorApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::button(ui, "Close", Variant::Secondary, p).clicked() {
                             self.show_exclusions = false;
+                            // El botón desaparece: el foco vuelve al que abrió el panel.
+                            self.return_focus = self.exclusions_button;
                         }
                     });
                     heading
@@ -1001,13 +1039,15 @@ impl PhosphorApp {
                 if widgets::button(ui, "Try the key again", Variant::Primary, p).clicked() {
                     self.focus_key = true;
                 }
-                if enabled(ui, idle, |ui| widgets::button(ui, "Anchor a fresh baseline…", Variant::Danger, p)).clicked() {
-                    self.confirm = Some(Confirm::Fresh);
+                let fresh = enabled(ui, idle, |ui| widgets::button(ui, "Anchor a fresh baseline…", Variant::Danger, p));
+                if fresh.clicked() {
+                    self.open_confirm(Confirm::Fresh, &fresh);
                 }
             }
             (Some(Alert::Corrupt(_)), _) => {
-                if enabled(ui, idle, |ui| widgets::button(ui, "Anchor a fresh baseline…", Variant::Danger, p)).clicked() {
-                    self.confirm = Some(Confirm::Fresh);
+                let fresh = enabled(ui, idle, |ui| widgets::button(ui, "Anchor a fresh baseline…", Variant::Danger, p));
+                if fresh.clicked() {
+                    self.open_confirm(Confirm::Fresh, &fresh);
                 }
             }
             (_, false) => {
@@ -1036,8 +1076,9 @@ impl PhosphorApp {
                 } else {
                     "Accept as new baseline…"
                 };
-                if enabled(ui, idle, |ui| widgets::button(ui, accept, Variant::Secondary, p)).clicked() {
-                    self.confirm = Some(Confirm::Accept);
+                let accept = enabled(ui, idle, |ui| widgets::button(ui, accept, Variant::Secondary, p));
+                if accept.clicked() {
+                    self.open_confirm(Confirm::Accept, &accept);
                 }
                 if !self.findings.is_empty() {
                     self.export_menu(ui, p);
@@ -1048,6 +1089,16 @@ impl PhosphorApp {
 
     fn export_menu(&mut self, ui: &mut Ui, p: &'static Palette) {
         let button = widgets::button(ui, "Export report…", Variant::Secondary, p);
+        let popup_id = egui::Popup::default_response_id(&button);
+        let keyboard_flag = popup_id.with("keyboard");
+        // Abierto con Enter o Espacio: el foco entra en el menú y, al cerrarse,
+        // vuelve al botón.
+        let by_keyboard = button.clicked()
+            && !button.clicked_by(egui::PointerButton::Primary)
+            && !egui::Popup::is_id_open(ui.ctx(), popup_id);
+        if !egui::Popup::is_id_open(ui.ctx(), popup_id) && ui.data_mut(|d| d.remove_temp::<bool>(keyboard_flag)).is_some() {
+            button.request_focus();
+        }
         let mut choice = None;
         // Se abre y se cierra con cada clic en el botón; un clic fuera o Escape
         // también lo cierran.
@@ -1056,10 +1107,15 @@ impl PhosphorApp {
             .layout(Layout::top_down_justified(Align::Min))
             .show(|ui| {
                 ui.set_min_width(260.0);
-                if ui.button("JSON, structured").clicked() {
+                let json = widgets::menu_item(ui, "JSON, structured", p);
+                if by_keyboard {
+                    json.request_focus();
+                    ui.data_mut(|d| d.insert_temp(keyboard_flag, true));
+                }
+                if json.clicked() {
                     choice = Some(false);
                 }
-                if ui.button("CEF, one line per change (ArcSight)").clicked() {
+                if widgets::menu_item(ui, "CEF, one line per change (ArcSight)", p).clicked() {
                     choice = Some(true);
                 }
                 if choice.is_some() {
@@ -1228,11 +1284,11 @@ impl PhosphorApp {
 
         match decision {
             Some(true) => {
-                self.confirm = None;
+                self.close_confirm();
                 let why = if kind == Confirm::Accept { AnchorWhy::Accept } else { AnchorWhy::Fresh };
                 self.start_anchor(ctx, why);
             }
-            Some(false) => self.confirm = None,
+            Some(false) => self.close_confirm(),
             None => {}
         }
     }
@@ -1313,7 +1369,9 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
     let kind = finding.kind();
     let path = finding.path().display().to_string();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {path}", kind.label())));
+    // Para lectores de pantalla: clase, ruta y detalle, que con el ratón se
+    // leen en la fila y en el tooltip.
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {path}. {}", kind.label(), detail_text(finding))));
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1364,23 +1422,51 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
                 ui.label(detail_text(other));
             }
         }
-        ui.label(RichText::new("Right-click to copy").size(12.0));
+        ui.label(RichText::new("Right-click, or press Enter, to copy").size(12.0));
     });
-    response.context_menu(|ui| {
-        if ui.button("Copy path").clicked() {
+
+    // El menú de copiar también se abre con el teclado (Enter, Espacio,
+    // Shift+F10 o la tecla de menú). Abierto así se ancla bajo la fila, el
+    // foco entra en él y, al cerrarse, vuelve a la fila.
+    let menu_id = egui::Popup::default_response_id(&response);
+    let keyboard_flag = menu_id.with("keyboard");
+    let by_keyboard = (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
+        || (response.has_focus() && ui.input(|i| i.key_pressed(Key::Menu) || (i.modifiers.shift && i.key_pressed(Key::F10))));
+    if !egui::Popup::is_id_open(ui.ctx(), menu_id) && ui.data_mut(|d| d.remove_temp::<bool>(keyboard_flag)).is_some() {
+        response.request_focus();
+    }
+    let open = if response.secondary_clicked() || by_keyboard {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if response.clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    let mut menu = egui::Popup::menu(&response).open_memory(open);
+    // Con el ratón se abre junto al puntero, como cualquier menú contextual.
+    if response.secondary_clicked() || egui::Popup::position_of_id(ui.ctx(), menu_id).is_some() {
+        menu = menu.at_pointer_fixed();
+    }
+    menu.show(|ui| {
+        let copy_path = widgets::menu_item(ui, "Copy path", p);
+        if by_keyboard {
+            copy_path.request_focus();
+            ui.data_mut(|d| d.insert_temp(keyboard_flag, true));
+        }
+        if copy_path.clicked() {
             ui.ctx().copy_text(path.clone());
             ui.close();
         }
-        if ui.button("Copy full path").clicked() {
+        if widgets::menu_item(ui, "Copy full path", p).clicked() {
             ui.ctx().copy_text(root.join(finding.path()).display().to_string());
             ui.close();
         }
         if let Finding::Modified { expected, actual, .. } = finding {
-            if ui.button("Copy baseline fingerprint").clicked() {
+            if widgets::menu_item(ui, "Copy baseline fingerprint", p).clicked() {
                 ui.ctx().copy_text(expected.clone());
                 ui.close();
             }
-            if ui.button("Copy current fingerprint").clicked() {
+            if widgets::menu_item(ui, "Copy current fingerprint", p).clicked() {
                 ui.ctx().copy_text(actual.clone());
                 ui.close();
             }
@@ -1429,6 +1515,10 @@ impl eframe::App for PhosphorApp {
         });
         if modal {
             self.confirm_dialog(&ctx, p);
+        }
+        // Al cerrar un diálogo o un panel, el foco vuelve al botón que lo abrió.
+        if let Some(id) = self.return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
         }
 
         if self.last_check.is_some() {

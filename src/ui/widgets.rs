@@ -227,6 +227,18 @@ pub fn focus_ring(ui: &Ui, response: &Response, p: &Palette) {
     }
 }
 
+/// Opción de un menú desplegable. El estilo de menú de egui quita el borde
+/// del estado enfocado y solo deja un relleno muy tenue; el anillo de foco se
+/// dibuja por dentro para que no lo recorte el marco del menú.
+pub fn menu_item(ui: &mut Ui, label: &str, p: &Palette) -> Response {
+    let response = ui.button(label);
+    if response.has_focus() {
+        let radius = ui.visuals().widgets.hovered.corner_radius;
+        ui.painter().rect_stroke(response.rect, radius, Stroke::new(2.0_f32, p.focus), StrokeKind::Inside);
+    }
+    response
+}
+
 pub fn tone(p: &Palette, kind: Kind) -> Tone {
     match kind {
         Kind::Modified => p.modified,
