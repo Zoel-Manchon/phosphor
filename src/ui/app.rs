@@ -9,8 +9,8 @@ use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self, SealState, Variant};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText,
-    Sense, Stroke, TextEdit, Theme, Ui, WidgetInfo, WidgetType,
+    pos2, vec2, Align, Align2, Color32, Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Panel, RichText,
+    Role, Sense, Stroke, StrokeKind, TextEdit, Theme, Ui, UiBuilder, WidgetInfo,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 /// escribe varias veces seguidas y basta con una sola verificación.
 const SETTLE: Duration = Duration::from_millis(350);
 const ROW_HEIGHT: f32 = 40.0;
+/// Margen interior de los campos de la cabecera. En egui el ancho deseado de
+/// un `TextEdit` incluye este margen, así que se suma a cada ancho calculado.
+const FIELD_MARGIN: Margin = Margin::symmetric(10, 11);
 
 /// Algo sobre el propio baseline que el operador debe saber.
 #[derive(Debug, Clone, PartialEq)]
@@ -608,11 +611,11 @@ impl PhosphorApp {
 
     // ── Vistas ──────────────────────────────────────────────────────────
 
-    fn header(&mut self, ctx: &egui::Context, p: &'static Palette, modal: bool) {
-        let frame = Frame::none()
+    fn header(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &'static Palette, modal: bool) {
+        let frame = Frame::NONE
             .fill(p.sheet)
-            .inner_margin(Margin { left: 28.0, right: 28.0, top: 14.0, bottom: 16.0 });
-        egui::TopBottomPanel::top("header").frame(frame).show(ctx, |ui| {
+            .inner_margin(Margin { left: 28, right: 28, top: 14, bottom: 16 });
+        Panel::top("header").frame(frame).show(ui, |ui| {
             if modal {
                 ui.disable();
             }
@@ -632,7 +635,7 @@ impl PhosphorApp {
                     let toggle = ui
                         .add(egui::Button::new(RichText::new(icon).size(16.0).color(p.ink)).min_size(vec2(40.0, 40.0)))
                         .on_hover_text(label);
-                    toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                    toggle.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
                     widgets::focus_ring(ui, &toggle, p);
                     if toggle.clicked() {
                         ctx.set_theme(if dark { Theme::Light } else { Theme::Dark });
@@ -676,9 +679,8 @@ impl PhosphorApp {
             let edit = TextEdit::singleline(&mut self.path_input)
                 .font(theme::mono(13.0))
                 .hint_text(hint)
-                .margin(Margin::symmetric(10.0, 11.0))
-                // El ancho deseado no incluye el margen interior (2 × 10 px).
-                .desired_width((ui.available_width() - 124.0).max(120.0));
+                .margin(FIELD_MARGIN)
+                .desired_width((ui.available_width() - 124.0).max(120.0) + FIELD_MARGIN.sum().x);
             let response = ui
                 .add(edit)
                 .labelled_by(label)
@@ -705,8 +707,8 @@ impl PhosphorApp {
                     TextEdit::singleline(&mut self.key)
                         .password(!self.show_key)
                         .hint_text("Leave empty to skip signing")
-                        .margin(Margin::symmetric(10.0, 11.0))
-                        .desired_width((ui.available_width() - reserved).max(100.0)),
+                        .margin(FIELD_MARGIN)
+                        .desired_width((ui.available_width() - reserved).max(100.0) + FIELD_MARGIN.sum().x),
                 )
                 .labelled_by(label)
                 .on_hover_text("Signs the baseline when you anchor it, and checks that signature when you open the folder. It's never saved to disk.");
@@ -732,14 +734,14 @@ impl PhosphorApp {
         });
     }
 
-    fn exclusions_panel(&mut self, ctx: &egui::Context, p: &'static Palette, modal: bool) {
-        let frame = Frame::none().fill(p.sheet).inner_margin(Margin::same(20.0));
-        egui::SidePanel::right("exclusions")
+    fn exclusions_panel(&mut self, ui: &mut Ui, p: &'static Palette, modal: bool) {
+        let frame = Frame::NONE.fill(p.sheet).inner_margin(Margin::same(20));
+        Panel::right("exclusions")
             .frame(frame)
             .resizable(true)
-            .default_width(320.0)
-            .width_range(260.0..=480.0)
-            .show(ctx, |ui| {
+            .default_size(320.0)
+            .size_range(260.0..=480.0)
+            .show(ui, |ui| {
                 if modal {
                     ui.disable();
                 }
@@ -765,7 +767,7 @@ impl PhosphorApp {
                         .font(theme::mono(13.0))
                         .desired_rows(8)
                         .desired_width(f32::INFINITY)
-                        .margin(Margin::same(10.0)),
+                        .margin(Margin::same(10)),
                 )
                 .labelled_by(label);
 
@@ -793,9 +795,9 @@ impl PhosphorApp {
             });
     }
 
-    fn status_bar(&self, ctx: &egui::Context, p: &'static Palette) {
-        let frame = Frame::none().fill(p.sheet).inner_margin(Margin::symmetric(28.0, 9.0));
-        egui::TopBottomPanel::bottom("status").frame(frame).show(ctx, |ui| {
+    fn status_bar(&self, ui: &mut Ui, p: &'static Palette) {
+        let frame = Frame::NONE.fill(p.sheet).inner_margin(Margin::symmetric(28, 9));
+        Panel::bottom("status").frame(frame).show(ui, |ui| {
             centered(ui, CONTENT_WIDTH, |ui| ui.horizontal(|ui| {
                 if let Some(busy) = self.busy {
                     ui.add(egui::Spinner::new().size(12.0).color(p.ink));
@@ -1046,35 +1048,38 @@ impl PhosphorApp {
 
     fn export_menu(&mut self, ui: &mut Ui, p: &'static Palette) {
         let button = widgets::button(ui, "Export report…", Variant::Secondary, p);
-        let popup = ui.make_persistent_id("export-menu");
-        if button.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
         let mut choice = None;
-        egui::popup_below_widget(ui, popup, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.set_min_width(260.0);
-            if ui.button("JSON, structured").clicked() {
-                choice = Some(false);
-            }
-            if ui.button("CEF, one line per change (ArcSight)").clicked() {
-                choice = Some(true);
-            }
-        });
+        // Se abre y se cierra con cada clic en el botón; un clic fuera o Escape
+        // también lo cierran.
+        egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .layout(Layout::top_down_justified(Align::Min))
+            .show(|ui| {
+                ui.set_min_width(260.0);
+                if ui.button("JSON, structured").clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("CEF, one line per change (ArcSight)").clicked() {
+                    choice = Some(true);
+                }
+                if choice.is_some() {
+                    ui.close();
+                }
+            });
         if let Some(cef) = choice {
-            ui.memory_mut(|m| m.close_popup());
             self.export(cef);
         }
     }
 
     fn changes(&mut self, ui: &mut Ui, p: &'static Palette, root: &Path) {
-        let frame = Frame::none()
+        let frame = Frame::NONE
             .fill(p.sheet)
             .stroke(Stroke::new(1.0_f32, p.rule))
-            .rounding(theme::RADIUS_CARD);
+            .corner_radius(theme::RADIUS_CARD);
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(ui.available_height());
-            Frame::none().inner_margin(Margin::symmetric(20.0, 12.0)).show(ui, |ui| {
+            Frame::NONE.inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
                     ui.label(RichText::new("Changes").font(theme::bold(17.0)).color(p.ink));
@@ -1099,8 +1104,9 @@ impl PhosphorApp {
                         ui.add(
                             TextEdit::singleline(&mut self.path_filter)
                                 .hint_text("Part of a path")
-                                .desired_width(180.0)
-                                .margin(Margin::symmetric(8.0, 7.0)),
+                                // 180 px de texto más el margen (2 × 8 px).
+                                .desired_width(196.0)
+                                .margin(Margin::symmetric(8, 7)),
                         )
                         .labelled_by(label);
                     }
@@ -1160,9 +1166,10 @@ impl PhosphorApp {
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, p: &'static Palette) {
         let Some(kind) = self.confirm else { return };
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::PanelResizeLine, Id::new("dim")))
-            .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        // El velo va en la capa de fondo, la de los paneles: se pinta después
+        // de ellos, así que los cubre, y la ventana (capa `Middle`) queda encima.
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.viewport_rect(), 0.0, Color32::from_black_alpha(120));
 
         let changes = self.change_count();
         let (title, body, action) = match kind {
@@ -1193,11 +1200,11 @@ impl PhosphorApp {
 
         let mut decision = None;
         egui::Window::new(RichText::new(title).font(theme::bold(18.0)).color(p.ink))
-            .id(Id::new("confirm"))
+            .id(Id::unique("confirm"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(Frame::window(&ctx.style()).inner_margin(Margin::same(22.0)))
+            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::same(22)))
             .show(ctx, |ui| {
                 ui.set_max_width(440.0);
                 ui.label(RichText::new(body).color(p.ink));
@@ -1238,22 +1245,25 @@ const CONTENT_WIDTH: f32 = 1180.0;
 fn centered<R>(ui: &mut Ui, max: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = ui.available_width().min(max);
     let side = ((ui.available_width() - width) / 2.0).max(0.0);
-    Frame::none()
-        .inner_margin(Margin { left: side, right: side, top: 0.0, bottom: 0.0 })
-        .show(ui, |ui| {
-            ui.set_width(width);
-            add(ui)
-        })
-        .inner
+    // Con un rectángulo y no con el margen de un Frame: los márgenes de egui
+    // son i8 y en una ventana ancha el hueco lateral pasa de 127 px.
+    let mut column = ui.available_rect_before_wrap();
+    column.min.x += side;
+    column.max.x = column.min.x + width;
+    ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+        ui.set_width(width);
+        add(ui)
+    })
+    .inner
 }
 
 /// Aviso en línea con el tinte de un tono: texto, nunca solo color.
 fn notice(ui: &mut Ui, tone: theme::Tone, text: &str) {
-    Frame::none()
+    Frame::NONE
         .fill(tone.tint)
         .stroke(Stroke::new(1.0_f32, tone.edge))
-        .rounding(theme::RADIUS_CONTROL)
-        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(tone.fg));
         });
@@ -1265,7 +1275,7 @@ fn enabled(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -
 }
 
 fn empty_state(ui: &mut Ui, p: &Palette, title: &str, text: &str) {
-    Frame::none().inner_margin(Margin::symmetric(32.0, 28.0)).show(ui, |ui| {
+    Frame::NONE.inner_margin(Margin::symmetric(32, 28)).show(ui, |ui| {
         ui.set_max_width(620.0);
         ui.label(RichText::new(title).font(theme::bold(17.0)).color(p.ink));
         ui.label(RichText::new(text).color(p.ink_soft));
@@ -1303,7 +1313,7 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
     let kind = finding.kind();
     let path = finding.path().display().to_string();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("{}: {path}", kind.label())));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {path}", kind.label())));
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1316,7 +1326,7 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
         };
         painter.rect_filled(rect, 0.0, fill);
         if response.has_focus() {
-            painter.rect_stroke(rect.shrink(2.0), 6.0, Stroke::new(2.0_f32, p.focus));
+            painter.rect_stroke(rect.shrink(2.0), 6, Stroke::new(2.0_f32, p.focus), StrokeKind::Middle);
         }
 
         // Etiqueta: tinte + icono + palabra.
@@ -1359,20 +1369,20 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
     response.context_menu(|ui| {
         if ui.button("Copy path").clicked() {
             ui.ctx().copy_text(path.clone());
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Copy full path").clicked() {
             ui.ctx().copy_text(root.join(finding.path()).display().to_string());
-            ui.close_menu();
+            ui.close();
         }
         if let Finding::Modified { expected, actual, .. } = finding {
             if ui.button("Copy baseline fingerprint").clicked() {
                 ui.ctx().copy_text(expected.clone());
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Copy current fingerprint").clicked() {
                 ui.ctx().copy_text(actual.clone());
-                ui.close_menu();
+                ui.close();
             }
         }
     });
@@ -1382,38 +1392,45 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
 fn truncated(ui: &Ui, text: String, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple_singleline(text, font, color);
     job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
-    ui.fonts(|f| f.layout_job(job))
+    ui.painter().layout_job(job)
 }
 
 impl eframe::App for PhosphorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let p = theme::palette(ctx);
+    /// Todo lo que no dibuja: eframe lo llama antes de cada `ui`, y también con
+    /// la ventana oculta o minimizada, así que la vigilancia sigue verificando
+    /// y avisando aunque no se vea la ventana.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
-        self.shortcuts(ctx);
+        if let Some(at) = self.changed_at {
+            ctx.request_repaint_after(SETTLE.saturating_sub(at.elapsed()));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let p = theme::palette(&ctx);
+        self.shortcuts(&ctx);
 
         let modal = self.confirm.is_some();
-        self.header(ctx, p, modal);
-        self.status_bar(ctx, p);
+        self.header(ui, &ctx, p, modal);
+        self.status_bar(ui, p);
         if self.show_exclusions {
-            self.exclusions_panel(ctx, p, modal);
+            self.exclusions_panel(ui, p, modal);
         }
-        let frame = Frame::none().fill(p.paper).inner_margin(Margin::symmetric(28.0, 20.0));
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        let frame = Frame::NONE.fill(p.paper).inner_margin(Margin::symmetric(28, 20));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if modal {
                 ui.disable();
             }
             centered(ui, CONTENT_WIDTH, |ui| match self.root.clone() {
                 None => self.welcome(ui, p),
-                Some(root) => self.workspace(ui, ctx, p, &root),
+                Some(root) => self.workspace(ui, &ctx, p, &root),
             });
         });
         if modal {
-            self.confirm_dialog(ctx, p);
+            self.confirm_dialog(&ctx, p);
         }
 
-        if let Some(at) = self.changed_at {
-            ctx.request_repaint_after(SETTLE.saturating_sub(at.elapsed()));
-        }
         if self.last_check.is_some() {
             // Para que "Last checked 12 s ago" avance.
             ctx.request_repaint_after(Duration::from_secs(1));

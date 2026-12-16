@@ -10,7 +10,8 @@
 //! texto/fondo cumplen WCAG AA (≥ 4.5:1), los bordes de controles ≥ 3:1, y
 //! ningún estado se comunica solo con color: siempre lleva icono y palabra.
 
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Rounding, Stroke, Theme, Visuals};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Theme, Visuals};
+use std::sync::Arc;
 
 /// Un color de estado en sus tres usos: texto/icono, fondo suave y borde.
 #[derive(Debug, Clone, Copy)]
@@ -115,9 +116,10 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
-/// Radios: más grandes cuanto más grande es la superficie.
-pub const RADIUS_CARD: f32 = 14.0;
-pub const RADIUS_CONTROL: f32 = 8.0;
+/// Radios (en px enteros, como los pide egui): más grandes cuanto más
+/// grande es la superficie.
+pub const RADIUS_CARD: u8 = 14;
+pub const RADIUS_CONTROL: u8 = 8;
 
 /// Aplica fuentes, ambos temas y el espaciado.
 pub fn apply(ctx: &egui::Context) {
@@ -137,7 +139,7 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(14.0, 8.0);
         style.spacing.interact_size = egui::vec2(36.0, 32.0);
-        style.spacing.menu_margin = egui::Margin::same(8.0);
+        style.spacing.menu_margin = egui::Margin::same(8);
         style.spacing.scroll.bar_width = 8.0;
         style.interaction.tooltip_delay = 0.4;
     });
@@ -151,7 +153,7 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     v.window_stroke = Stroke::new(1.0_f32, p.rule);
     v.extreme_bg_color = p.field;
     v.faint_bg_color = p.paper;
-    v.code_bg_color = p.paper;
+    v.code.bg_color = p.paper;
     v.hyperlink_color = p.ok.fg;
     v.warn_fg_color = p.added.fg;
     v.error_fg_color = p.modified.fg;
@@ -159,8 +161,8 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     // El borde de un campo de texto con foco usa `selection.stroke`.
     v.selection.stroke = Stroke::new(2.0_f32, p.focus);
     v.text_cursor.stroke = Stroke::new(2.0_f32, p.ink);
-    v.window_rounding = Rounding::same(RADIUS_CARD);
-    v.menu_rounding = Rounding::same(RADIUS_CONTROL);
+    v.window_corner_radius = CornerRadius::same(RADIUS_CARD);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_CONTROL);
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let hover = mix(p.sheet, p.ink, 0.07);
@@ -193,7 +195,7 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     w.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-        state.rounding = Rounding::same(RADIUS_CONTROL);
+        state.corner_radius = CornerRadius::same(RADIUS_CONTROL);
         state.expansion = 0.0;
     }
     v
@@ -239,7 +241,7 @@ fn install_fonts(ctx: &egui::Context) {
 
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: Option<Vec<u8>>, family: FontFamily| {
         if let Some(bytes) = bytes {
-            fonts.font_data.insert(name.into(), FontData::from_owned(bytes));
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
             fonts.families.entry(family).or_default().insert(0, name.into());
         }
     };

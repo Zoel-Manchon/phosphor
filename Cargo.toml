@@ -2,8 +2,9 @@
 name = "phosphor"
 version = "0.1.0"
 edition = "2021"
-# is_multiple_of y slice::as_chunks (signing.rs) se estabilizaron en 1.87 y 1.88.
-rust-version = "1.88"
+# egui/eframe 0.38 exigen 1.95 (el código propio, con is_multiple_of y
+# slice::as_chunks en signing.rs, se conformaría con 1.88).
+rust-version = "1.95"
 description = "Desktop file integrity monitor — SHA-256 baselines, real-time tamper detection"
 
 [[bin]]
@@ -11,8 +12,22 @@ name = "phosphor"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
+# eframe 0.38 dibuja por defecto con wgpu; phosphor sigue con glow
+# (OpenGL), el renderizador de siempre: binario más pequeño, compila antes y
+# no depende de DX12/Vulkan. Son las funciones por defecto de antes, más
+# `clipboard` y `links`, que ahora hay que pedir aparte.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+# Las fuentes de emoji monocromas venían con `default_fonts` hasta 0.29; sin
+# ellas el icono de tema (☀ / 🌙) sale como un recuadro vacío.
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 sha2 = "0.10"
 hmac = "0.12"
 walkdir = "2"
@@ -22,6 +37,12 @@ serde_json = "1"
 rfd = "0.15"
 notify-rust = "4"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Lo que añadía `winit/default` en Linux, que eframe ya no activa sin sus
+# funciones por defecto: cargar Wayland en tiempo de ejecución y dibujar las
+# decoraciones de ventana del lado del cliente.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
 
 [profile.release]
 opt-level = 3

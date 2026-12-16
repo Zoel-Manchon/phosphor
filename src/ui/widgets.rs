@@ -4,7 +4,7 @@
 
 use crate::core::integrity::Kind;
 use crate::ui::theme::{self, Palette, Tone};
-use egui::{pos2, vec2, Color32, Pos2, Rect, Response, RichText, Rounding, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType};
+use egui::{pos2, vec2, Color32, CornerRadius, Pos2, Rect, Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo};
 use std::f32::consts::TAU;
 
 /// El estado que muestra el sello.
@@ -82,7 +82,7 @@ fn band(painter: &egui::Painter, center: Pos2, scale: f32, spec: (f32, f32, f32,
 /// del color y del texto que lo acompaña) dice el estado de la carpeta.
 pub fn seal(ui: &mut Ui, diameter: f32, state: SealState, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, state.describe()));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, state.describe()));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -129,7 +129,7 @@ pub fn seal(ui: &mut Ui, diameter: f32, state: SealState, p: &Palette) -> Respon
         SealState::Locked => {
             // Candado: cuerpo y arco.
             let body = Rect::from_center_size(c + vec2(0.0, 6.0) * s, vec2(30.0, 22.0) * s);
-            painter.rect_filled(body, Rounding::same(3.0 * s), ink);
+            painter.rect_filled(body, CornerRadius::from(3.0 * s), ink);
             let arc: Vec<Pos2> = (0..=16)
                 .map(|i| {
                     let th = std::f32::consts::PI * (1.0 + i as f32 / 16.0);
@@ -199,7 +199,7 @@ pub fn button(ui: &mut Ui, label: &str, variant: Variant, p: &Palette) -> Respon
         egui::Button::new(text)
             .fill(fill)
             .stroke(stroke)
-            .rounding(theme::RADIUS_CONTROL)
+            .corner_radius(theme::RADIUS_CONTROL)
             .min_size(vec2(0.0, 40.0)),
     );
     if response.hovered() && ui.is_enabled() {
@@ -223,7 +223,7 @@ fn veil(p: &Palette, filled: bool) -> Color32 {
 pub fn focus_ring(ui: &Ui, response: &Response, p: &Palette) {
     if response.has_focus() {
         ui.painter()
-            .rect_stroke(response.rect.expand(3.0), theme::RADIUS_CONTROL + 3.0, Stroke::new(2.0_f32, p.focus));
+            .rect_stroke(response.rect.expand(3.0), theme::RADIUS_CONTROL + 3, Stroke::new(2.0_f32, p.focus), StrokeKind::Middle);
     }
 }
 
@@ -273,15 +273,16 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, tone: Option<Tone>, p: &Pa
         egui::Button::new(text.color(fg))
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, edge))
-            .rounding(17.0)
+            .corner_radius(17)
             .min_size(vec2(0.0, 32.0)),
     );
-    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, label));
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, label));
     if response.hovered() && !selected {
-        ui.painter().rect_filled(response.rect, 17.0, veil(p, false));
+        ui.painter().rect_filled(response.rect, 17, veil(p, false));
     }
     if response.has_focus() {
-        ui.painter().rect_stroke(response.rect.expand(3.0), 20.0, Stroke::new(2.0_f32, p.focus));
+        ui.painter()
+            .rect_stroke(response.rect.expand(3.0), 20, Stroke::new(2.0_f32, p.focus), StrokeKind::Middle);
     }
     response
 }
@@ -303,11 +304,11 @@ pub fn card(p: &Palette, alert: bool) -> egui::Frame {
     } else {
         (p.sheet, Stroke::new(1.0_f32, p.rule))
     };
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(fill)
         .stroke(stroke)
-        .rounding(theme::RADIUS_CARD)
-        .inner_margin(egui::Margin::symmetric(24.0, 20.0))
+        .corner_radius(theme::RADIUS_CARD)
+        .inner_margin(egui::Margin::symmetric(24, 20))
 }
 
 /// Encabezado de campo de formulario. Devuelve el id para `labelled_by`.

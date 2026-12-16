@@ -159,7 +159,7 @@ A native desktop app, best run on the host OS. See **BUILD_WINDOWS.md** for a na
 Windows build — fluid GPU rendering, native dialogs, and notifications that fire while
 minimised.
 
-Needs Rust 1.88 or later.
+Needs Rust 1.95 or later (egui/eframe 0.38).
 
 ```bash
 cargo run --release
