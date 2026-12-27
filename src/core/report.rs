@@ -29,8 +29,9 @@ pub fn to_json(root: &Path, findings: &[Finding], generated_at_ms: u128) -> Stri
                     item["expected_sha256"] = expected.as_str().into();
                     item["actual_sha256"] = actual.as_str().into();
                 }
+                Finding::Added { actual, .. } => item["actual_sha256"] = actual.as_str().into(),
+                Finding::Deleted { expected, .. } => item["expected_sha256"] = expected.as_str().into(),
                 Finding::Unreadable { reason, .. } => item["reason"] = reason.as_str().into(),
-                Finding::Added { .. } | Finding::Deleted { .. } => {}
             }
             item
         })
@@ -70,8 +71,9 @@ pub fn to_cef(root: &Path, findings: &[Finding], generated_at_ms: u128) -> Strin
                     extension.push(("oldFileHash", expected.clone()));
                     extension.push(("fileHash", actual.clone()));
                 }
+                Finding::Added { actual, .. } => extension.push(("fileHash", actual.clone())),
+                Finding::Deleted { expected, .. } => extension.push(("oldFileHash", expected.clone())),
                 Finding::Unreadable { reason, .. } => extension.push(("reason", reason.clone())),
-                Finding::Added { .. } | Finding::Deleted { .. } => {}
             }
             let extension = extension
                 .iter()
@@ -114,7 +116,7 @@ mod tests {
     #[test]
     fn json_includes_verdict_count_and_hashes() {
         let findings = vec![
-            Finding::Added { path: PathBuf::from("new.txt") },
+            Finding::Added { path: PathBuf::from("new.txt"), actual: "cc".into() },
             Finding::Modified { path: PathBuf::from("m.txt"), expected: "aa".into(), actual: "bb".into() },
         ];
         let json = to_json(Path::new("/x"), &findings, 1_700_000_000_000);
@@ -123,6 +125,7 @@ mod tests {
         assert!(json.contains("new.txt"));
         assert!(json.contains("\"expected_sha256\": \"aa\""));
         assert!(json.contains("\"actual_sha256\": \"bb\""));
+        assert!(json.contains("\"actual_sha256\": \"cc\""));
     }
 
     #[test]
@@ -133,17 +136,18 @@ mod tests {
     #[test]
     fn cef_one_line_per_finding() {
         let findings = vec![
-            Finding::Added { path: PathBuf::from("a") },
-            Finding::Deleted { path: PathBuf::from("b") },
+            Finding::Added { path: PathBuf::from("a"), actual: "aa".into() },
+            Finding::Deleted { path: PathBuf::from("b"), expected: "bb".into() },
         ];
         let cef = to_cef(Path::new("/x"), &findings, 0);
         assert_eq!(cef.lines().count(), 2);
         assert!(cef.starts_with("CEF:0|phosphor|phosphor|"));
+        assert!(cef.contains(" fileHash=aa") && cef.contains(" oldFileHash=bb"));
     }
 
     #[test]
     fn cef_escapes_windows_paths_and_separators() {
-        let findings = vec![Finding::Added { path: PathBuf::from(r"dir\a=b|c.txt") }];
+        let findings = vec![Finding::Added { path: PathBuf::from(r"dir\a=b|c.txt"), actual: "aa".into() }];
         let cef = to_cef(Path::new("/x"), &findings, 0);
         assert!(cef.contains(r"fname=dir\\a\=b|c.txt"), "{cef}");
     }

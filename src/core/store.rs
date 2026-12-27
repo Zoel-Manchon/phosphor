@@ -3,8 +3,8 @@
 //! fuera de la UI, para poder probarla.
 
 use super::baseline::{hash_file, Baseline};
-use super::signing::{sign, verify, SignedBaseline};
-use std::fs::File;
+use super::signing::{sign, verify, Kdf, SignedBaseline};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -12,7 +12,9 @@ use std::path::Path;
 #[derive(Debug)]
 pub enum Loaded {
     /// Se puede usar: firma válida, o sin firma y sin clave que exigirla.
-    Trusted { baseline: Baseline, signed: bool },
+    /// `outdated`: la firma vale, pero es de antes de derivar la clave con
+    /// Argon2id; conviene volver a firmar.
+    Trusted { baseline: Baseline, signed: bool, outdated: bool },
     /// Hay clave, pero el archivo no está firmado. Puede ser un baseline
     /// anterior a la clave… o uno reescrito por quien quitó la firma para
     /// esquivarla. Se usa, pero avisando.
@@ -40,17 +42,24 @@ pub fn load(path: &Path, key: &[u8]) -> Loaded {
         if key.is_empty() {
             return Loaded::KeyRequired;
         }
-        if !verify(&signed.payload, key, &signed.hmac) {
+        let valid = match &signed.kdf {
+            Some(kdf) => match kdf.derive(key) {
+                Ok(derived) => verify(&signed.payload, &derived, &signed.hmac),
+                Err(reason) => return Loaded::Corrupt(reason),
+            },
+            None => verify(&signed.payload, key, &signed.hmac),
+        };
+        if !valid {
             return Loaded::Tampered;
         }
         return match serde_json::from_str(&signed.payload) {
-            Ok(baseline) => Loaded::Trusted { baseline, signed: true },
+            Ok(baseline) => Loaded::Trusted { baseline, signed: true, outdated: signed.kdf.is_none() },
             Err(error) => Loaded::Corrupt(error.to_string()),
         };
     }
 
     match serde_json::from_str::<Baseline>(&text) {
-        Ok(baseline) if key.is_empty() => Loaded::Trusted { baseline, signed: false },
+        Ok(baseline) if key.is_empty() => Loaded::Trusted { baseline, signed: false, outdated: false },
         Ok(baseline) => Loaded::Unsigned(baseline),
         Err(error) => Loaded::Corrupt(error.to_string()),
     }
@@ -63,8 +72,10 @@ pub fn save(path: &Path, baseline: &Baseline, key: &[u8]) -> io::Result<()> {
         serde_json::to_string_pretty(baseline)?
     } else {
         let payload = serde_json::to_string(baseline)?;
-        let hmac = sign(&payload, key);
-        serde_json::to_string_pretty(&SignedBaseline { payload, hmac })?
+        let kdf = Kdf::fresh().map_err(io::Error::other)?;
+        let derived = kdf.derive(key).map_err(io::Error::other)?;
+        let hmac = sign(&payload, &derived);
+        serde_json::to_string_pretty(&SignedBaseline { payload, hmac, kdf: Some(kdf) })?
     };
     write_atomic(path, json.as_bytes())
 }
@@ -81,8 +92,16 @@ pub fn fingerprint(path: &Path) -> io::Result<Option<String>> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
+    // El temporal tiene un nombre predecible en una carpeta donde quizá escriba
+    // un atacante. Si deja ahí un enlace a otro archivo, abrirlo sin más lo
+    // sobrescribiría con nuestros permisos. Se quita lo que haya (también los
+    // restos de un corte anterior) y `create_new` se niega a seguir enlaces.
+    match std::fs::remove_file(&tmp) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let result = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -114,7 +133,7 @@ mod tests {
         let (dir, baseline) = anchored("store_plain");
         let path = dir.join(BASELINE_FILENAME);
         save(&path, &baseline, b"").unwrap();
-        assert!(matches!(load(&path, b""), Loaded::Trusted { baseline: b, signed: false } if b == baseline));
+        assert!(matches!(load(&path, b""), Loaded::Trusted { baseline: b, signed: false, .. } if b == baseline));
         assert!(!dir.join(".phosphor.json.tmp").exists());
     }
 
@@ -123,7 +142,55 @@ mod tests {
         let (dir, baseline) = anchored("store_signed");
         let path = dir.join(BASELINE_FILENAME);
         save(&path, &baseline, b"k").unwrap();
-        assert!(matches!(load(&path, b"k"), Loaded::Trusted { baseline: b, signed: true } if b == baseline));
+        assert!(matches!(load(&path, b"k"), Loaded::Trusted { baseline: b, signed: true, outdated: false } if b == baseline));
+    }
+
+    /// Un baseline firmado por la 0.1: HMAC directo con la passphrase.
+    fn save_legacy(path: &Path, baseline: &Baseline, key: &[u8]) {
+        let payload = serde_json::to_string(baseline).unwrap();
+        let hmac = sign(&payload, key);
+        fs::write(path, serde_json::to_string(&SignedBaseline { payload, hmac, kdf: None }).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn baselines_signed_by_older_versions_still_open() {
+        let (dir, baseline) = anchored("store_legacy");
+        let path = dir.join(BASELINE_FILENAME);
+        save_legacy(&path, &baseline, b"k");
+        assert!(matches!(load(&path, b"k"), Loaded::Trusted { baseline: b, signed: true, outdated: true } if b == baseline));
+        assert!(matches!(load(&path, b"other"), Loaded::Tampered));
+    }
+
+    #[test]
+    fn dropping_the_key_derivation_does_not_help_an_attacker() {
+        let (dir, baseline) = anchored("store_kdf_strip");
+        let path = dir.join(BASELINE_FILENAME);
+        save(&path, &baseline, b"k").unwrap();
+        let mut signed: SignedBaseline = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        signed.kdf = None;
+        fs::write(&path, serde_json::to_string(&signed).unwrap()).unwrap();
+        assert!(matches!(load(&path, b"k"), Loaded::Tampered));
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_block_saving() {
+        let (dir, baseline) = anchored("store_leftover");
+        let path = dir.join(BASELINE_FILENAME);
+        fs::write(dir.join(".phosphor.json.tmp"), b"half a baseline").unwrap();
+        save(&path, &baseline, b"").unwrap();
+        assert!(matches!(load(&path, b""), Loaded::Trusted { .. }));
+        assert!(!dir.join(".phosphor.json.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_not_written_through() {
+        let (dir, baseline) = anchored("store_planted");
+        let victim = temp_dir("store_victim").join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".phosphor.json.tmp")).unwrap();
+        save(&dir.join(BASELINE_FILENAME), &baseline, b"").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
     }
 
     #[test]

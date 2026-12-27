@@ -1,12 +1,15 @@
 //! Patrones de exclusión estilo .gitignore (subconjunto simple pero útil):
 //! - un nombre suelto (`target`, `node_modules`) excluye cualquier componente
 //!   de ruta que coincida exactamente,
-//! - un patrón con `*` hace glob sobre el nombre de archivo (`*.log`, `*.tmp`).
+//! - un patrón con `*` hace glob sobre el nombre de archivo (`*.log`, `*.tmp`),
+//! - una barra final (`target/`, `cache*/`) limita el patrón a carpetas,
+//! - una barra en medio o al principio (`docs/private`, `/build`) ancla el
+//!   patrón a la raíz; `*` no cruza carpetas y `**` cubre cualquier número.
 //!
-//! No pretende ser gitignore completo — cubre el 90% de casos reales.
+//! No pretende ser gitignore completo (no hay negación con `!`), pero sí
+//! cumplir lo que cualquiera espera al escribir `target/`.
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Exclusiones por defecto: artefactos de compilación, dependencias y ruido.
 pub const DEFAULT_PATTERNS: [&str; 5] = ["target", "node_modules", ".git", "*.log", "*.tmp"];
@@ -46,26 +49,86 @@ impl IgnoreSet {
         self.patterns.join("\n")
     }
 
-    /// ¿Debe ignorarse esta ruta relativa? Se comprueba cada componente
-    /// (para excluir directorios enteros) y el nombre de archivo (para globs).
+    /// ¿Debe ignorarse este archivo (ruta relativa a la raíz)?
     pub fn is_ignored(&self, relative: &Path) -> bool {
-        let name = relative.file_name().and_then(OsStr::to_str);
-        self.patterns.iter().any(|pattern| {
-            if pattern.contains('*') {
-                name.is_some_and(|name| glob_match(pattern, name))
-            } else {
-                relative.components().any(|component| component.as_os_str() == pattern.as_str())
-            }
-        })
+        let parts = components(relative);
+        self.patterns.iter().any(|pattern| Rule::parse(pattern).matches_file(&parts))
     }
 
-    /// ¿Se puede podar un directorio con este nombre sin descender en él?
-    /// Solo por nombre exacto: es justo el caso en que `is_ignored` excluiría
-    /// todo lo que contiene, así que podar no cambia el resultado.
-    pub fn prunes_dir(&self, name: &OsStr) -> bool {
-        self.patterns
-            .iter()
-            .any(|pattern| !pattern.contains('*') && name == pattern.as_str())
+    /// ¿Queda excluido todo lo que hay bajo esta carpeta, sea cual sea su
+    /// nombre? Entonces se puede podar sin descender en ella. Un glob sobre el
+    /// nombre de archivo (`*.log`) no poda: una carpeta `x.log` puede contener
+    /// archivos que sí se vigilan.
+    pub fn prunes_dir(&self, relative: &Path) -> bool {
+        let parts = components(relative);
+        self.patterns.iter().any(|pattern| Rule::parse(pattern).covers_dir(&parts))
+    }
+}
+
+/// Los nombres que componen una ruta relativa. Un nombre que no es UTF-8 pasa a
+/// ser una cadena que ningún patrón razonable casa: el escaneo lo informa aparte.
+fn components(relative: &Path) -> Vec<&str> {
+    relative
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .map(|c| c.as_os_str().to_str().unwrap_or("\u{fffd}"))
+        .collect()
+}
+
+/// Un patrón ya interpretado.
+enum Rule<'a> {
+    /// Sin barras: un nombre o un glob, en cualquier nivel.
+    Name { glob: &'a str, dirs_only: bool },
+    /// Con barras: segmentos anclados a la raíz.
+    Path { segments: Vec<&'a str>, dirs_only: bool },
+}
+
+impl<'a> Rule<'a> {
+    fn parse(pattern: &'a str) -> Self {
+        // En Windows es natural escribir `docs\private`. En el resto de sistemas
+        // `\` es un carácter válido de nombre de archivo y no se toca.
+        let slash = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+        let body = pattern.trim_end_matches(slash);
+        let dirs_only = body.len() < pattern.len();
+        if body.contains(slash) {
+            let segments = body.split(slash).filter(|s| !s.is_empty() && *s != ".").collect();
+            Rule::Path { segments, dirs_only }
+        } else {
+            Rule::Name { glob: body, dirs_only }
+        }
+    }
+
+    fn matches_file(&self, parts: &[&str]) -> bool {
+        let Some((name, dirs)) = parts.split_last() else { return false };
+        match self {
+            Rule::Name { glob, dirs_only: true } => dirs.iter().any(|part| glob_match(glob, part)),
+            Rule::Name { glob, .. } if glob.contains('*') => glob_match(glob, name),
+            Rule::Name { glob, .. } => parts.contains(glob),
+            Rule::Path { segments, dirs_only } => match_prefix(segments, if *dirs_only { dirs } else { parts }),
+        }
+    }
+
+    fn covers_dir(&self, dirs: &[&str]) -> bool {
+        match self {
+            Rule::Name { glob, dirs_only: true } => dirs.iter().any(|part| glob_match(glob, part)),
+            Rule::Name { glob, .. } => !glob.contains('*') && dirs.contains(glob),
+            Rule::Path { segments, .. } => match_prefix(segments, dirs),
+        }
+    }
+}
+
+/// ¿Casan los segmentos con el principio de la ruta? Casar con una carpeta
+/// excluye también todo lo que contiene.
+fn match_prefix(segments: &[&str], parts: &[&str]) -> bool {
+    match segments.split_first() {
+        // Un patrón vacío (`/`) no excluye nada: excluirlo todo por una errata
+        // dejaría la carpeta sin vigilar.
+        None => false,
+        Some((&"**", [])) => !parts.is_empty(),
+        Some((&"**", rest)) => (0..=parts.len()).any(|skip| match_prefix(rest, &parts[skip..])),
+        Some((first, rest)) => parts
+            .split_first()
+            .is_some_and(|(part, others)| glob_match(first, part) && (rest.is_empty() || match_prefix(rest, others))),
     }
 }
 
@@ -133,10 +196,56 @@ mod tests {
     }
 
     #[test]
-    fn prunes_only_exact_directory_names() {
+    fn prunes_only_directories_excluded_whole() {
         let set = IgnoreSet::from_text("node_modules\ncache*");
-        assert!(set.prunes_dir(OsStr::new("node_modules")));
-        assert!(!set.prunes_dir(OsStr::new("cache_dir")));
-        assert!(!set.prunes_dir(OsStr::new("src")));
+        assert!(set.prunes_dir(Path::new("web/node_modules")));
+        assert!(!set.prunes_dir(Path::new("cache_dir")));
+        assert!(!set.prunes_dir(Path::new("src")));
+    }
+
+    #[test]
+    fn a_trailing_slash_excludes_the_directory_but_not_a_file() {
+        let set = IgnoreSet::from_text("target/\ncache*/");
+        assert!(set.is_ignored(Path::new("target/debug/app")));
+        assert!(set.is_ignored(Path::new("web/cache_v2/x.bin")));
+        assert!(set.prunes_dir(Path::new("target")));
+        assert!(!set.is_ignored(Path::new("target")));
+        assert!(!set.is_ignored(Path::new("cache_notes.txt")));
+    }
+
+    #[test]
+    fn a_path_pattern_is_anchored_to_the_root() {
+        let set = IgnoreSet::from_text("docs/private\n/build\nlogs/*.txt");
+        assert!(set.is_ignored(Path::new("docs/private/key.pem")));
+        assert!(set.prunes_dir(Path::new("docs/private")));
+        assert!(!set.is_ignored(Path::new("other/docs/private/key.pem")));
+        assert!(set.is_ignored(Path::new("build/out.o")));
+        assert!(!set.is_ignored(Path::new("src/build/out.o")));
+        assert!(set.is_ignored(Path::new("logs/a.txt")));
+        assert!(!set.is_ignored(Path::new("logs/old/a.txt")));
+    }
+
+    #[test]
+    fn double_star_spans_directories() {
+        let set = IgnoreSet::from_text("**/generated/*.rs\nassets/**");
+        assert!(set.is_ignored(Path::new("generated/a.rs")));
+        assert!(set.is_ignored(Path::new("a/b/generated/c.rs")));
+        assert!(!set.is_ignored(Path::new("a/generated.rs")));
+        assert!(set.is_ignored(Path::new("assets/img/logo.png")));
+        assert!(!set.is_ignored(Path::new("assets")));
+    }
+
+    #[test]
+    fn a_lone_slash_does_not_exclude_everything() {
+        let set = IgnoreSet::from_text("/\n./");
+        assert!(!set.is_ignored(Path::new("a.txt")));
+        assert!(!set.prunes_dir(Path::new("src")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslashes_separate_folders_on_windows() {
+        let set = IgnoreSet::from_text(r"docs\private");
+        assert!(set.is_ignored(Path::new("docs/private/key.pem")));
     }
 }

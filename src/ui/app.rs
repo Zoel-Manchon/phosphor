@@ -1,9 +1,9 @@
-use crate::core::baseline::{Baseline, Scan};
+use crate::core::baseline::{Baseline, Scan, SYMLINK_PREFIX};
 use crate::core::ignore::IgnoreSet;
-use crate::core::integrity::{diff, Finding, Kind};
+use crate::core::integrity::{diff, unreviewed, Finding, Kind};
 use crate::core::store::{self, Loaded};
 use crate::core::task::{Poll, Task};
-use crate::core::watcher::FsWatcher;
+use crate::core::watcher::{Debounce, FsWatcher};
 use crate::core::{report, BASELINE_FILENAME};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self, SealState, Variant};
@@ -16,13 +16,24 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Espera tras el último evento antes de verificar: un editor que guarda
-/// escribe varias veces seguidas y basta con una sola verificación.
-const SETTLE: Duration = Duration::from_millis(350);
+/// Vigilando, se verifica también cada tanto aunque no llegue ningún evento.
+/// Los avisos del sistema se pueden perder (en Windows, si se llena el búfer,
+/// ni siquiera se sabe), y así un cambio perdido se ve tarde pero se ve.
+const RECHECK: Duration = Duration::from_secs(10 * 60);
+/// Con la carpeta ilocalizable se reintenta mucho antes: comprobarlo es barato.
+const RETRY: Duration = Duration::from_secs(10);
+/// Una carpeta que tarda mucho en verificarse se repasa con menos frecuencia,
+/// para no tener el disco leyendo sin parar: como mucho, 1/10 del tiempo.
+const RECHECK_LOAD: u32 = 10;
+
+const ANCHORING: &str = "Anchoring…";
+const CHECKING: &str = "Checking…";
+
 const ROW_HEIGHT: f32 = 40.0;
-/// Margen interior de los campos de la cabecera. En egui el ancho deseado de
-/// un `TextEdit` incluye este margen, así que se suma a cada ancho calculado.
-const FIELD_MARGIN: Margin = Margin::symmetric(10, 11);
+/// Margen interior de los campos de la cabecera.
+const FIELD_MARGIN: Margin = Margin::symmetric(10, 9);
+/// La misma altura que los botones que tienen al lado, sea cual sea la fuente.
+const FIELD_HEIGHT: f32 = 40.0;
 
 /// Algo sobre el propio baseline que el operador debe saber.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +85,9 @@ enum CheckWhy {
     Manual,
     Watch,
     Start,
+    /// La carpeta cambió entre la última verificación y el "Accept": se
+    /// verifica de nuevo para que el operador vea lo que iba a aceptar.
+    Unseen,
 }
 
 /// Lo que devuelve un trabajo en segundo plano.
@@ -84,9 +98,12 @@ enum Outcome {
         signed: bool,
         why: AnchorWhy,
     },
+    /// No se ancló: había cambios que el operador no llegó a ver.
+    Unseen,
     Checked {
         scan: Result<Scan, String>,
         store: Result<Option<String>, String>,
+        took: Duration,
         why: CheckWhy,
     },
 }
@@ -112,6 +129,11 @@ pub struct PhosphorApp {
 
     findings: Vec<Finding>,
     last_check: Option<LastCheck>,
+    /// La última verificación falló entera (carpeta borrada, movida, unidad
+    /// desconectada…). Mientras dure no hay veredicto que valga.
+    check_error: Option<String>,
+    /// Cuándo toca el próximo repaso si no llega ningún evento.
+    recheck_at: Option<Instant>,
     /// Hallazgos ya notificados, para no repetir la alerta de escritorio.
     seen: HashSet<(Kind, PathBuf)>,
 
@@ -119,8 +141,8 @@ pub struct PhosphorApp {
     show_exclusions: bool,
 
     watcher: Option<FsWatcher>,
-    /// Hubo cambios en disco que aún no se han verificado.
-    changed_at: Option<Instant>,
+    /// Cambios en disco que aún no se han verificado.
+    pending: Debounce,
     task: Option<Task<Outcome>>,
     busy: Option<&'static str>,
     /// Se pidió una verificación mientras otra estaba en curso.
@@ -155,11 +177,13 @@ impl Default for PhosphorApp {
             store_digest: None,
             findings: Vec::new(),
             last_check: None,
+            check_error: None,
+            recheck_at: None,
             seen: HashSet::new(),
             exclusions: IgnoreSet::default().to_text(),
             show_exclusions: false,
             watcher: None,
-            changed_at: None,
+            pending: Debounce::default(),
             task: None,
             busy: None,
             queued: false,
@@ -213,8 +237,13 @@ fn ago(at: Instant) -> String {
     }
 }
 
-fn short_hash(hash: &str) -> &str {
-    hash.get(..8).unwrap_or(hash)
+/// Una huella en corto. De un enlace simbólico se registra su destino, no un
+/// hash: recortarlo a ocho letras daba "symlink:" a ambos lados del cambio.
+fn brief(digest: &str) -> String {
+    match digest.strip_prefix(SYMLINK_PREFIX) {
+        Some(target) => format!("link to {target}"),
+        None => format!("{}…", digest.get(..8).unwrap_or(digest)),
+    }
 }
 
 impl PhosphorApp {
@@ -271,9 +300,11 @@ impl PhosphorApp {
     }
 
     fn open_folder(&mut self, dir: PathBuf) {
+        // Absoluta: con `phosphor .` los informes decían "." como raíz, y una
+        // ruta relativa deja de valer si cambia el directorio de trabajo.
         // Recompuesta por componentes: "C:/a/b/" y "C:\a\b" son la misma
         // carpeta y así se muestran igual en el campo y en la barra de estado.
-        let dir: PathBuf = dir.components().collect();
+        let dir: PathBuf = std::path::absolute(&dir).unwrap_or(dir).components().collect();
         self.stop_guarding();
         // Un trabajo de la carpeta anterior ya no interesa: al soltar el Task
         // su resultado se descarta.
@@ -293,17 +324,21 @@ impl PhosphorApp {
         self.signed = false;
         self.findings.clear();
         self.last_check = None;
+        self.check_error = None;
         self.seen.clear();
         self.filter = None;
 
-        let loaded = store::load(&store, self.key.as_bytes());
+        // La huella antes que el contenido: si alguien cambia el archivo entre
+        // las dos lecturas, la siguiente verificación lo nota. Al revés, la
+        // huella sería la del archivo cambiado y no saltaría nada.
         self.store_digest = store::fingerprint(&store).ok().flatten();
-        match loaded {
-            Loaded::Trusted { baseline, signed } => {
+        match store::load(&store, self.key.as_bytes()) {
+            Loaded::Trusted { baseline, signed, outdated } => {
                 let text = format!(
-                    "Baseline opened: {}{}.",
+                    "Baseline opened: {}{}.{}",
                     files(baseline.entries.len()),
-                    if signed { ", signature checked" } else { "" }
+                    if signed { ", signature checked" } else { "" },
+                    if outdated { " Its signature uses an older format: accept the baseline again to strengthen it." } else { "" }
                 );
                 self.adopt(baseline, signed);
                 self.say(Tone::Info, text);
@@ -340,17 +375,31 @@ impl PhosphorApp {
 
     fn start_anchor(&mut self, ctx: &egui::Context, why: AnchorWhy) {
         let Some(root) = self.root.clone() else { return };
-        if self.task.is_some() {
+        // Una verificación en curso no puede hacer que se ignore lo que el
+        // operador acaba de confirmar: anclar la sustituye.
+        if self.busy == Some(ANCHORING) {
             return;
         }
+        self.queued = false;
         let ignore = IgnoreSet::from_text(&self.exclusions);
         let key = self.key.clone();
         self.applied_key = key.clone();
-        self.changed_at = None;
-        self.busy = Some("Anchoring…");
+        self.pending.clear();
+        self.busy = Some(ANCHORING);
+        // Lo que el operador ha podido revisar antes de aceptar.
+        let reviewed = match (&self.reference, &self.last_check, why) {
+            (Some(reference), Some(_), AnchorWhy::Accept) => Some((reference.clone(), self.findings.clone())),
+            _ => None,
+        };
         let ctx = ctx.clone();
         self.task = Some(Task::spawn(move || {
             let scan = Baseline::scan(&root, &ignore).map_err(|e| e.to_string());
+            if let (Ok(scan), Some((reference, findings))) = (&scan, &reviewed) {
+                if !unreviewed(reference, findings, scan, &ignore).is_empty() {
+                    ctx.request_repaint();
+                    return Outcome::Unseen;
+                }
+            }
             let saved = match &scan {
                 Ok(scan) => {
                     let store = root.join(BASELINE_FILENAME);
@@ -376,21 +425,32 @@ impl PhosphorApp {
         // Siempre con las reglas guardadas en el baseline, no con las que se
         // estén editando: si no, cada cambio de la lista daría falsos hallazgos.
         let ignore = reference.ignore_set(&IgnoreSet::from_text(&self.exclusions));
-        self.changed_at = None;
-        self.busy = Some("Checking…");
+        self.pending.clear();
+        self.busy = Some(CHECKING);
         let ctx = ctx.clone();
         self.task = Some(Task::spawn(move || {
+            let start = Instant::now();
             let scan = Baseline::scan(&root, &ignore).map_err(|e| e.to_string());
             let store = store::fingerprint(&root.join(BASELINE_FILENAME)).map_err(|e| e.to_string());
             ctx.request_repaint();
-            Outcome::Checked { scan, store, why }
+            Outcome::Checked { scan, store, took: start.elapsed(), why }
         }));
     }
 
-    fn finish(&mut self, outcome: Outcome) {
+    fn finish(&mut self, ctx: &egui::Context, outcome: Outcome) {
         match outcome {
-            Outcome::Anchored { scan, saved, signed, why } => self.finish_anchor(scan, saved, signed, why),
-            Outcome::Checked { scan, store, why } => self.finish_check(scan, store, why),
+            Outcome::Anchored { scan, saved, signed, why } => {
+                self.finish_anchor(scan, saved, signed, why);
+                // Las exclusiones pueden ser otras, y el watcher filtra con ellas.
+                if self.watcher.is_some() {
+                    let _ = self.watch(ctx);
+                }
+            }
+            Outcome::Unseen => self.start_check(ctx, CheckWhy::Unseen),
+            Outcome::Checked { scan, store, took, why } => {
+                self.recheck_at = Some(Instant::now() + if scan.is_ok() { RECHECK.max(took * RECHECK_LOAD) } else { RETRY });
+                self.finish_check(scan, store, why);
+            }
         }
     }
 
@@ -402,6 +462,7 @@ impl PhosphorApp {
         let total = scan.baseline.entries.len();
         let unreadable = scan.unreadable.len();
         self.alert = None;
+        self.check_error = None;
         self.adopt(scan.baseline, signed);
         self.findings = scan
             .unreadable
@@ -440,8 +501,22 @@ impl PhosphorApp {
     fn finish_check(&mut self, scan: Result<Scan, String>, store: Result<Option<String>, String>, why: CheckWhy) {
         let Some(reference) = self.reference.as_ref() else { return };
         match scan {
-            Err(error) => self.say(Tone::Error, format!("Couldn't check the folder: {error}")),
+            Err(error) => {
+                // Sin poder mirar no se puede afirmar nada: ni el veredicto
+                // anterior ni su lista siguen valiendo. Tampoco tiene sentido
+                // decir que alguien borró el archivo de baseline: no se llega
+                // ni a la carpeta.
+                self.findings.clear();
+                self.last_check = None;
+                self.say(Tone::Error, "Couldn't check the folder.");
+                if self.watcher.is_some() && self.check_error.is_none() {
+                    self.notify(format!("{} can't be checked any more", self.folder_name()));
+                }
+                self.check_error = Some(error);
+                return;
+            }
             Ok(scan) => {
+                let recovered = self.check_error.take().is_some();
                 let total = scan.baseline.entries.len();
                 self.findings = diff(reference, &scan);
                 self.last_check = Some(LastCheck { at: Instant::now(), files: total });
@@ -453,13 +528,17 @@ impl PhosphorApp {
                 let changes = self.change_count();
 
                 match why {
+                    CheckWhy::Unseen => self.say(
+                        Tone::Warning,
+                        "The folder changed after the last check, so nothing was accepted. Review the list, then accept again.",
+                    ),
                     CheckWhy::Watch if fresh > 0 => self.say(
                         Tone::Warning,
                         format!("Change detected: {} new {}.", count(fresh), plural(fresh, "finding", "findings")),
                     ),
                     // Nada nuevo (p. ej. nuestra propia escritura): el mensaje
                     // anterior, como "Report saved", sigue siendo el relevante.
-                    CheckWhy::Watch if unchanged => {}
+                    CheckWhy::Watch if unchanged && !recovered => {}
                     _ if changes == 0 => self.say(Tone::Success, format!("Checked {}. Everything matches.", files(total))),
                     _ => self.say(
                         Tone::Warning,
@@ -510,11 +589,8 @@ impl PhosphorApp {
             self.stop_guarding();
             return self.say(Tone::Info, "Stopped guarding.");
         }
-        let Some(root) = self.root.clone() else { return };
-        let wake = ctx.clone();
-        match FsWatcher::start(&root, move || wake.request_repaint()) {
-            Ok(watcher) => {
-                self.watcher = Some(watcher);
+        match self.watch(ctx) {
+            Ok(()) => {
                 self.say(Tone::Info, "Guarding. Checking the folder now…");
                 // Lo que cambió antes de empezar a vigilar también cuenta.
                 self.start_check(ctx, CheckWhy::Start);
@@ -523,9 +599,21 @@ impl PhosphorApp {
         }
     }
 
+    /// Pone en marcha el watcher, o lo sustituye por uno nuevo. Si falla, deja
+    /// el que hubiera: en el repaso periódico se vuelve a intentar.
+    fn watch(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let Some(root) = self.root.clone() else { return Ok(()) };
+        let editing = IgnoreSet::from_text(&self.exclusions);
+        let ignore = self.reference.as_ref().map_or_else(|| editing.clone(), |r| r.ignore_set(&editing));
+        let wake = ctx.clone();
+        self.watcher = Some(FsWatcher::start(&root, ignore, move || wake.request_repaint()).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
     fn stop_guarding(&mut self) {
         self.watcher = None;
-        self.changed_at = None;
+        self.pending.clear();
+        self.recheck_at = None;
     }
 
     fn folder_name(&self) -> String {
@@ -566,6 +654,10 @@ impl PhosphorApp {
     }
 
     fn notify(&self, body: String) {
+        // Los tests no deben llenar el escritorio de avisos.
+        if cfg!(test) {
+            return;
+        }
         // En un hilo aparte: en algunos sistemas mostrar la notificación bloquea.
         std::thread::spawn(move || {
             let _ = notify_rust::Notification::new()
@@ -577,7 +669,7 @@ impl PhosphorApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         if self.watcher.as_ref().is_some_and(FsWatcher::changed) {
-            self.changed_at = Some(Instant::now());
+            self.pending.event(Instant::now());
         }
 
         let polled = self.task.as_ref().map(Task::poll);
@@ -585,7 +677,7 @@ impl PhosphorApp {
             Some(Poll::Done(outcome)) => {
                 self.task = None;
                 self.busy = None;
-                self.finish(outcome);
+                self.finish(ctx, outcome);
             }
             Some(Poll::Lost) => {
                 self.task = None;
@@ -596,9 +688,15 @@ impl PhosphorApp {
         }
 
         if self.task.is_none() {
-            let settled = self.changed_at.is_some_and(|t| t.elapsed() >= SETTLE);
+            let now = Instant::now();
             let queued = std::mem::take(&mut self.queued);
-            if settled || queued {
+            let overdue = self.watcher.is_some() && self.recheck_at.is_some_and(|at| at <= now);
+            if overdue {
+                // Un watcher puede quedarse sordo sin avisar: si borran la
+                // carpeta y la vuelven a crear, sigue mirando la antigua.
+                let _ = self.watch(ctx);
+            }
+            if queued || overdue || self.pending.is_due(now) {
                 self.start_check(ctx, CheckWhy::Watch);
             }
         }
@@ -711,12 +809,15 @@ impl PhosphorApp {
     fn folder_field(&mut self, ui: &mut Ui, p: &'static Palette) {
         let label = widgets::field_label(ui, "Protected folder", None, p);
         ui.horizontal(|ui| {
+            let browse = widgets::button_width(ui, "Browse…", Variant::Secondary) + ui.spacing().item_spacing.x;
             let hint = if cfg!(windows) { r"C:\path\to\folder" } else { "/path/to/folder" };
             let edit = TextEdit::singleline(&mut self.path_input)
                 .font(theme::mono(13.0))
                 .hint_text(hint)
                 .margin(FIELD_MARGIN)
-                .desired_width((ui.available_width() - 124.0).max(120.0) + FIELD_MARGIN.sum().x);
+                .min_size(vec2(0.0, FIELD_HEIGHT))
+                .align(Align2::LEFT_CENTER)
+                .desired_width((ui.available_width() - browse).max(120.0));
             let response = ui
                 .add(edit)
                 .labelled_by(label)
@@ -737,14 +838,21 @@ impl PhosphorApp {
         let label = widgets::field_label(ui, "Signing key", Some("(optional)"), p);
         ui.horizontal(|ui| {
             let pending = self.root.is_some() && self.key != self.applied_key;
-            let reserved = 94.0 + if pending { 112.0 } else { 0.0 };
+            let (word, hint) = if self.show_key { ("Hide", "Hide the key") } else { ("Show", "Show the key") };
+            let gap = ui.spacing().item_spacing.x;
+            let mut reserved = widgets::button_width(ui, word, Variant::Secondary) + gap;
+            if pending {
+                reserved += widgets::button_width(ui, "Apply key", Variant::Primary) + gap;
+            }
             let response = ui
                 .add(
                     TextEdit::singleline(&mut self.key)
                         .password(!self.show_key)
                         .hint_text("Leave empty to skip signing")
                         .margin(FIELD_MARGIN)
-                        .desired_width((ui.available_width() - reserved).max(100.0) + FIELD_MARGIN.sum().x),
+                        .min_size(vec2(0.0, FIELD_HEIGHT))
+                        .align(Align2::LEFT_CENTER)
+                        .desired_width((ui.available_width() - reserved).max(100.0)),
                 )
                 .labelled_by(label)
                 .on_hover_text("Signs the baseline when you anchor it, and checks that signature when you open the folder. It's never saved to disk.");
@@ -753,7 +861,6 @@ impl PhosphorApp {
             }
             let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-            let (word, hint) = if self.show_key { ("Hide", "Hide the key") } else { ("Show", "Show the key") };
             if widgets::button(ui, word, Variant::Secondary, p).on_hover_text(hint).clicked() {
                 self.show_key = !self.show_key;
             }
@@ -795,7 +902,7 @@ impl PhosphorApp {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Files and folders that match these patterns are left out of the baseline.").color(p.ink));
                 ui.label(
-                    RichText::new("One pattern per line: a file or folder name such as node_modules, or a wildcard on the file name such as *.log. Lines starting with # are skipped.")
+                    RichText::new("One pattern per line: a file or folder name such as node_modules, a wildcard on the file name such as *.log, a folder only such as build/, or a path from the root such as docs/private. Lines starting with # are skipped.")
                         .color(p.ink_soft),
                 );
                 ui.add_space(6.0);
@@ -913,7 +1020,7 @@ impl PhosphorApp {
     }
 
     fn workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &'static Palette, root: &Path) {
-        let alarming = matches!(self.alert, Some(Alert::Tampered | Alert::Corrupt(_) | Alert::StoreChanged { .. }));
+        let alarming = matches!(self.alert, Some(Alert::Tampered | Alert::Corrupt(_) | Alert::StoreChanged { .. })) || self.check_error.is_some();
         widgets::card(p, alarming).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.verdict(ui, ctx, p);
@@ -945,6 +1052,15 @@ impl PhosphorApp {
                 "The baseline file can't be read".into(),
                 p.modified.fg,
                 format!("{BASELINE_FILENAME} exists but isn't a valid baseline ({reason}). It may have been truncated or edited by hand. Anchor a fresh baseline once you know the folder is clean."),
+            ),
+            (_, Some(_)) if self.check_error.is_some() => (
+                SealState::Unreachable,
+                "The folder can't be checked".into(),
+                p.modified.fg,
+                format!(
+                    "Phosphor couldn't read this folder ({}). It may have been moved, deleted or disconnected. Until a check succeeds, nothing here says the files are intact.",
+                    self.check_error.as_deref().unwrap_or_default()
+                ),
             ),
             (Some(Alert::StoreChanged { removed }), Some(_)) => (
                 SealState::Cracked,
@@ -1057,7 +1173,8 @@ impl PhosphorApp {
             }
             (alert, true) => {
                 let store_changed = matches!(alert, Some(Alert::StoreChanged { .. }));
-                if store_changed && widgets::button(ui, "Restore the baseline file", Variant::Primary, p).clicked() {
+                // Sin acceso a la carpeta no hay dónde restaurarlo.
+                if store_changed && self.check_error.is_none() && widgets::button(ui, "Restore the baseline file", Variant::Primary, p).clicked() {
                     self.restore_store();
                 }
                 let verify_style = if store_changed { Variant::Secondary } else { Variant::Primary };
@@ -1209,14 +1326,20 @@ impl PhosphorApp {
             }
 
             let detail = ui.available_width() >= 720.0;
-            column_heads(ui, p, detail);
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                    for index in range {
-                        finding_row(ui, p, root, rows[index], index, detail);
-                    }
-                });
+            // La lista se queda dentro del borde y por encima de la curva de las
+            // esquinas: el difuminado con el que egui avisa de que hay más filas
+            // es un rectángulo opaco, y los taparía.
+            let inside = Margin { left: 1, right: 1, top: 0, bottom: 8 };
+            Frame::NONE.inner_margin(inside).show(ui, |ui| {
+                column_heads(ui, p, detail);
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                        for index in range {
+                            finding_row(ui, p, root, rows[index], index, detail);
+                        }
+                    });
+            });
         });
     }
 
@@ -1358,7 +1481,7 @@ fn column_heads(ui: &mut Ui, p: &Palette, detail: bool) {
 
 fn detail_text(finding: &Finding) -> String {
     match finding {
-        Finding::Modified { expected, actual, .. } => format!("was {}…  now {}…", short_hash(expected), short_hash(actual)),
+        Finding::Modified { expected, actual, .. } => format!("was {}  now {}", brief(expected), brief(actual)),
         Finding::Added { .. } => "Not in the baseline".into(),
         Finding::Deleted { .. } => "Missing from disk".into(),
         Finding::Unreadable { reason, .. } => reason.clone(),
@@ -1461,14 +1584,18 @@ fn finding_row(ui: &mut Ui, p: &Palette, root: &Path, finding: &Finding, index: 
             ui.ctx().copy_text(root.join(finding.path()).display().to_string());
             ui.close();
         }
-        if let Finding::Modified { expected, actual, .. } = finding {
-            if widgets::menu_item(ui, "Copy baseline fingerprint", p).clicked() {
-                ui.ctx().copy_text(expected.clone());
-                ui.close();
-            }
-            if widgets::menu_item(ui, "Copy current fingerprint", p).clicked() {
-                ui.ctx().copy_text(actual.clone());
-                ui.close();
+        let (expected, actual) = match finding {
+            Finding::Modified { expected, actual, .. } => (Some(expected), Some(actual)),
+            Finding::Added { actual, .. } => (None, Some(actual)),
+            Finding::Deleted { expected, .. } => (Some(expected), None),
+            Finding::Unreadable { .. } => (None, None),
+        };
+        for (label, digest) in [("Copy baseline fingerprint", expected), ("Copy current fingerprint", actual)] {
+            if let Some(digest) = digest {
+                if widgets::menu_item(ui, label, p).clicked() {
+                    ui.ctx().copy_text(digest.clone());
+                    ui.close();
+                }
             }
         }
     });
@@ -1487,8 +1614,12 @@ impl eframe::App for PhosphorApp {
     /// y avisando aunque no se vea la ventana.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
-        if let Some(at) = self.changed_at {
-            ctx.request_repaint_after(SETTLE.saturating_sub(at.elapsed()));
+        let now = Instant::now();
+        if let Some(wait) = self.pending.wait(now) {
+            ctx.request_repaint_after(wait);
+        }
+        if let (Some(_), Some(at)) = (&self.watcher, self.recheck_at) {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
         }
     }
 
@@ -1525,5 +1656,168 @@ impl eframe::App for PhosphorApp {
             // Para que "Last checked 12 s ago" avance.
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::baseline::tests::temp_dir;
+    use std::fs;
+
+    /// Bombea el trabajo en segundo plano, como haría eframe en cada frame,
+    /// hasta que se cumpla `until` o pase `max`.
+    fn pump(app: &mut PhosphorApp, ctx: &egui::Context, max: Duration, until: impl Fn(&PhosphorApp) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < max {
+            app.poll_background(ctx);
+            if until(app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// Una carpeta con dos archivos, ya anclada y abierta.
+    fn anchored(name: &str) -> (PhosphorApp, egui::Context, PathBuf) {
+        let dir = temp_dir(name);
+        fs::write(dir.join("a.txt"), b"aaa").unwrap();
+        fs::write(dir.join("b.txt"), b"bbb").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = PhosphorApp::default();
+        app.open_folder(dir.clone());
+        app.start_anchor(&ctx, AnchorWhy::First);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert_eq!(app.reference.as_ref().unwrap().entries.len(), 2);
+        (app, ctx, dir)
+    }
+
+    fn check(app: &mut PhosphorApp, ctx: &egui::Context) {
+        app.start_check(ctx, CheckWhy::Manual);
+        assert!(pump(app, ctx, LONG, |a| a.task.is_none()));
+    }
+
+    #[test]
+    fn constant_writes_do_not_postpone_the_check_forever() {
+        let (mut app, ctx, dir) = anchored("starvation");
+        app.toggle_guard(&ctx);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert!(app.findings.is_empty());
+
+        // Alguien escribe cada 50 ms, sin dejar nunca una pausa.
+        let noisy = dir.join("a.txt");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let mut n = 0u32;
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = fs::write(&noisy, n.to_string());
+                n += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let seen = pump(&mut app, &ctx, Duration::from_secs(6), |a| !a.findings.is_empty());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(seen, "the change was never checked while writes kept coming");
+    }
+
+    fn seal(app: &PhosphorApp) -> SealState {
+        app.verdict_text(&theme::LIGHT).0
+    }
+
+    #[test]
+    fn a_vanished_folder_never_keeps_a_clean_verdict() {
+        let (mut app, ctx, dir) = anchored("vanished");
+        check(&mut app, &ctx);
+        assert_eq!(seal(&app), SealState::Intact);
+
+        let away = dir.with_extension("away");
+        let _ = fs::remove_dir_all(&away);
+        fs::rename(&dir, &away).unwrap();
+        check(&mut app, &ctx);
+        assert_eq!(seal(&app), SealState::Unreachable);
+        // Que no se llegue a la carpeta no es que alguien borrara el baseline.
+        assert_eq!(app.alert, None);
+        assert!(!app.checked());
+
+        fs::rename(&away, &dir).unwrap();
+        app.start_check(&ctx, CheckWhy::Watch);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert_eq!(seal(&app), SealState::Intact);
+        assert!(app.status.text.contains("Everything matches"), "the error stayed on screen: {}", app.status.text);
+    }
+
+    #[test]
+    fn guarding_checks_now_and_then_even_without_events() {
+        let (mut app, ctx, dir) = anchored("recheck");
+        app.toggle_guard(&ctx);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert!(app.recheck_at.is_some_and(|at| at > Instant::now() + RECHECK / 2));
+
+        // Un watcher sordo: mira otra carpeta y no se entera de nada.
+        let elsewhere = temp_dir("recheck_elsewhere");
+        app.watcher = Some(FsWatcher::start(&elsewhere, IgnoreSet::default(), || {}).unwrap());
+        fs::write(dir.join("a.txt"), b"changed").unwrap();
+        app.poll_background(&ctx);
+        assert!(app.task.is_none(), "nothing announced the change");
+
+        app.recheck_at = Some(Instant::now());
+        assert!(pump(&mut app, &ctx, LONG, |a| a.change_count() == 1));
+
+        // Y el repaso ha cambiado el watcher sordo por uno que sí oye.
+        fs::write(dir.join("b.txt"), b"changed").unwrap();
+        assert!(pump(&mut app, &ctx, LONG, |a| a.change_count() == 2));
+    }
+
+    #[test]
+    fn relative_folders_become_absolute() {
+        let mut app = PhosphorApp::default();
+        app.open_folder(PathBuf::from("."));
+        assert!(app.root.as_ref().unwrap().is_absolute());
+        assert_ne!(app.folder_name(), "the protected folder");
+    }
+
+    #[test]
+    fn a_link_shows_its_target_instead_of_a_cut_hash() {
+        assert_eq!(brief("0123456789abcdef"), "01234567…");
+        assert_eq!(brief("symlink:../evil.sh"), "link to ../evil.sh");
+    }
+
+    #[test]
+    fn accepting_during_a_check_is_not_ignored() {
+        let (mut app, ctx, dir) = anchored("accept_busy");
+        fs::write(dir.join("a.txt"), b"changed").unwrap();
+        check(&mut app, &ctx);
+        assert_eq!(app.change_count(), 1);
+
+        app.start_check(&ctx, CheckWhy::Watch);
+        app.start_anchor(&ctx, AnchorWhy::Accept);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert!(app.findings.is_empty(), "the accepted baseline was never anchored");
+    }
+
+    #[test]
+    fn accepting_does_not_trust_changes_nobody_saw() {
+        let (mut app, ctx, dir) = anchored("accept_unseen");
+        fs::write(dir.join("a.txt"), b"legitimate").unwrap();
+        check(&mut app, &ctx);
+
+        // Entre la revisión y el "Accept", alguien cuela otro cambio.
+        fs::write(dir.join("b.txt"), b"evil").unwrap();
+        app.start_anchor(&ctx, AnchorWhy::Accept);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert_eq!(app.change_count(), 2, "b.txt was trusted without ever being listed");
+        assert!(app.status.text.contains("nothing was accepted"));
+
+        // Ahora sí lo ha visto: aceptar de nuevo funciona.
+        app.start_anchor(&ctx, AnchorWhy::Accept);
+        assert!(pump(&mut app, &ctx, LONG, |a| a.task.is_none()));
+        assert_eq!(app.change_count(), 0);
+        check(&mut app, &ctx);
+        assert_eq!(seal(&app), SealState::Intact);
     }
 }

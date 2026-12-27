@@ -24,6 +24,8 @@ pub enum SealState {
     Partial,
     /// El propio baseline no es de fiar: el sello se agrieta.
     Cracked,
+    /// La carpeta entera no se puede leer: no hay veredicto ninguno.
+    Unreachable,
 }
 
 impl SealState {
@@ -37,6 +39,7 @@ impl SealState {
             SealState::Broken(n) => format!("Seal broken: {n} changes"),
             SealState::Partial => "Seal incomplete: some files could not be read".into(),
             SealState::Cracked => "Seal cracked: the baseline itself cannot be trusted".into(),
+            SealState::Unreachable => "Seal unknown: the folder could not be checked".into(),
         }
     }
 }
@@ -94,7 +97,7 @@ pub fn seal(ui: &mut Ui, diameter: f32, state: SealState, p: &Palette) -> Respon
         SealState::Empty => (p.ink_soft, p.paper),
         SealState::Locked | SealState::Pending => (p.ink, p.paper),
         SealState::Intact => (p.ok.fg, p.ok.tint),
-        SealState::Broken(_) | SealState::Cracked => (p.modified.fg, p.modified.tint),
+        SealState::Broken(_) | SealState::Cracked | SealState::Unreachable => (p.modified.fg, p.modified.tint),
         SealState::Partial => (p.added.fg, p.added.tint),
     };
     let fine = Stroke::new((0.9 * s).max(0.8), ink);
@@ -123,7 +126,7 @@ pub fn seal(ui: &mut Ui, diameter: f32, state: SealState, p: &Palette) -> Respon
             let size = if label.len() > 2 { 30.0 } else { 42.0 } * s;
             painter.text(c, egui::Align2::CENTER_CENTER, label, theme::bold(size), ink);
         }
-        SealState::Partial => {
+        SealState::Partial | SealState::Unreachable => {
             painter.text(c, egui::Align2::CENTER_CENTER, "?", theme::bold(42.0 * s), ink);
         }
         SealState::Locked => {
@@ -208,6 +211,14 @@ pub fn button(ui: &mut Ui, label: &str, variant: Variant, p: &Palette) -> Respon
     }
     focus_ring(ui, &response, p);
     response
+}
+
+/// Ancho que ocupará `button` con esta etiqueta, para repartir la fila antes de
+/// dibujarlo: así el campo de al lado llega justo hasta él, sea cual sea la fuente.
+pub fn button_width(ui: &Ui, label: &str, variant: Variant) -> f32 {
+    let font = if variant == Variant::Secondary { egui::TextStyle::Button.resolve(ui.style()) } else { theme::bold(14.0) };
+    let text = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    text.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 /// Velo del estado hover: aclara los rellenos oscuros y oscurece los claros.
