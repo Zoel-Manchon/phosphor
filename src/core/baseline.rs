@@ -41,7 +41,7 @@ pub struct Scan {
 
 /// Prefijo del "hash" de un enlace simbólico: se registra su destino, no su
 /// contenido, para que cambiar un archivo por un enlace (o añadir uno) se vea.
-const SYMLINK_PREFIX: &str = "symlink:";
+pub const SYMLINK_PREFIX: &str = "symlink:";
 
 impl Baseline {
     /// Recorre `root` y hashea cada archivo regular, saltándose el propio
@@ -52,16 +52,21 @@ impl Baseline {
         let mut unreadable = Vec::new();
         let own_store = Path::new(BASELINE_FILENAME);
 
-        // Los directorios excluidos por nombre se podan sin descender en ellos:
+        // Las carpetas excluidas enteras se podan sin descender en ellas:
         // recorrer todo `node_modules` para luego descartarlo era tiempo perdido.
-        let walker = WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|entry| entry.depth() == 0 || !(entry.file_type().is_dir() && ignore.prunes_dir(entry.file_name())));
+        let walker = WalkDir::new(root).into_iter().filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !entry.path().strip_prefix(root).is_ok_and(|relative| ignore.prunes_dir(relative))
+        });
 
         for item in walker {
             let entry = match item {
                 Ok(entry) => entry,
-                Err(error) if error.depth() == 0 => return Err(io::Error::other(error)),
+                // El motivo a secas: la ruta ya la pone quien muestra el error.
+                Err(error) if error.depth() == 0 => {
+                    return Err(error.into_io_error().unwrap_or_else(|| io::Error::other("the folder can't be read")));
+                }
                 Err(error) => {
                     let path = error
                         .path()
@@ -88,6 +93,14 @@ impl Baseline {
             // nombre en cualquier otra carpeta es contenido normal y se vigila:
             // si no, sería un escondite perfecto.
             if relative == own_store || ignore.is_ignored(&relative) {
+                continue;
+            }
+
+            // El baseline es JSON y solo admite nombres Unicode. Un único nombre
+            // que no lo sea impedía guardar el baseline entero; ahora se informa
+            // como ilegible y el resto de la carpeta queda cubierto.
+            if relative.to_str().is_none() {
+                unreadable.push(Unreadable { path: relative, reason: "its name isn't valid Unicode".into() });
                 continue;
             }
 
@@ -209,6 +222,31 @@ pub(crate) mod tests {
         let dir = temp_dir("rules");
         let scan = Baseline::scan(&dir, &IgnoreSet::from_text("*.log\ncache")).unwrap();
         assert_eq!(scan.baseline.ignore, Some(vec!["*.log".to_string(), "cache".to_string()]));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_name_that_is_not_unicode_is_reported_and_does_not_block_saving() {
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            // Un sustituto suelto: NTFS lo admite, UTF-8 no.
+            std::ffi::OsString::from_wide(&[0x0061, 0xD800, 0x0062])
+        };
+        #[cfg(target_os = "linux")]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![b'a', 0xFF, b'b'])
+        };
+        let dir = temp_dir("not_unicode");
+        fs::write(dir.join("ok.txt"), b"ok").unwrap();
+        fs::write(dir.join(&name), b"payload").unwrap();
+
+        let scan = Baseline::scan(&dir, &IgnoreSet::from_text("")).unwrap();
+
+        assert_eq!(scan.baseline.entries.len(), 1);
+        assert_eq!(scan.unreadable.len(), 1);
+        assert!(serde_json::to_string(&scan.baseline).is_ok());
     }
 
     #[test]

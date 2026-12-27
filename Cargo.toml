@@ -1,6 +1,6 @@
 [package]
 name = "phosphor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # egui/eframe 0.38 exigen 1.95 (el código propio, con is_multiple_of y
 # slice::as_chunks en signing.rs, se conformaría con 1.88).
@@ -30,6 +30,10 @@ eframe = { version = "0.38", default-features = false, features = [
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 sha2 = "0.10"
 hmac = "0.12"
+# Deriva la clave de firma a partir de lo que teclea el operador. Sin las
+# funciones por defecto: no hace falta su formato de hash de contraseñas.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
 walkdir = "2"
 notify = "7"
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +47,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # decoraciones de ventana del lado del cliente.
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+
+# Argon2 es lento a propósito, y sin optimizar lo es unas 30 veces más: abrir un
+# baseline firmado con `cargo run` congelaría la ventana varios segundos.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
