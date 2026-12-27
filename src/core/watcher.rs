@@ -8,7 +8,7 @@
 //! concurrencia vive aislada aquí.
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,8 +39,8 @@ impl FsWatcher {
 
     fn start_with(root: &Path, ignore: IgnoreSet, presence: Duration, wake: impl Fn() + Send + Clone + 'static) -> notify::Result<Self> {
         let (tx, rx) = channel();
-        let base = root.to_path_buf();
-        let (vanish_tx, vanish_wake, vanish_root) = (tx.clone(), wake.clone(), base.clone());
+        let base = reported_root(root);
+        let (vanish_tx, vanish_wake, vanish_root) = (tx.clone(), wake.clone(), root.to_path_buf());
 
         // Colapsamos cualquier evento a una simple señal "algo cambió":
         // no nos importa el detalle, re-verificaremos la carpeta entera.
@@ -80,6 +80,17 @@ impl FsWatcher {
             any = true;
         }
         any
+    }
+}
+
+/// La ruta con la que empiezan los eventos de `root`. Windows e inotify usan la
+/// que se les dio; FSEvents, en macOS, siempre la real. Si la carpeta se abría a
+/// través de un enlace (`/tmp` ya es uno), ningún evento parecía estar dentro de
+/// ella y las exclusiones no se aplicaban.
+fn reported_root(root: &Path) -> PathBuf {
+    match root.canonicalize() {
+        Ok(real) if cfg!(target_os = "macos") => real,
+        _ => root.to_path_buf(),
     }
 }
 
@@ -164,7 +175,6 @@ mod tests {
     use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind};
     use notify::{Error, Event, EventKind};
     use std::fs;
-    use std::path::PathBuf;
 
     fn event(kind: EventKind, path: PathBuf) -> notify::Result<Event> {
         Ok(Event::new(kind).add_path(path))
