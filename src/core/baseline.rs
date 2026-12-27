@@ -266,4 +266,38 @@ pub(crate) mod tests {
 
         assert_eq!(scan.baseline.entries.get(Path::new("link")).map(String::as_str), Some("symlink:real.txt"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_is_reported_and_never_as_deleted() {
+        use crate::core::integrity::{diff, Kind};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("no_permission");
+        fs::write(dir.join("open.txt"), b"open").unwrap();
+        fs::write(dir.join("secret.txt"), b"secret").unwrap();
+        fs::create_dir(dir.join("locked")).unwrap();
+        fs::write(dir.join("locked/inside.txt"), b"inside").unwrap();
+        let rules = IgnoreSet::from_text("");
+        let reference = Baseline::scan(&dir, &rules).unwrap().baseline;
+        assert_eq!(reference.entries.len(), 3);
+
+        let set_mode = |name: &str, mode| fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode("secret.txt", 0o000);
+        set_mode("locked", 0o000);
+        let permissions_apply = File::open(dir.join("secret.txt")).is_err();
+        let scan = Baseline::scan(&dir, &rules);
+        // Antes de comprobar nada, para que la carpeta se pueda borrar.
+        set_mode("secret.txt", 0o600);
+        set_mode("locked", 0o700);
+
+        // root lee cualquier archivo, tenga los permisos que tenga: dentro de un
+        // contenedor no hay nada que probar. En CI los tests no corren como root.
+        if !permissions_apply {
+            return;
+        }
+        let findings = diff(&reference, &scan.unwrap());
+        let found: Vec<_> = findings.iter().map(|f| (f.path().to_str().unwrap(), f.kind())).collect();
+        assert_eq!(found, [("locked", Kind::Unreadable), ("secret.txt", Kind::Unreadable)]);
+    }
 }

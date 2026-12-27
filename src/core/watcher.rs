@@ -8,7 +8,7 @@
 //! concurrencia vive aislada aquí.
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,8 +39,8 @@ impl FsWatcher {
 
     fn start_with(root: &Path, ignore: IgnoreSet, presence: Duration, wake: impl Fn() + Send + Clone + 'static) -> notify::Result<Self> {
         let (tx, rx) = channel();
-        let base = root.to_path_buf();
-        let (vanish_tx, vanish_wake, vanish_root) = (tx.clone(), wake.clone(), base.clone());
+        let base = reported_root(root);
+        let (vanish_tx, vanish_wake, vanish_root) = (tx.clone(), wake.clone(), root.to_path_buf());
 
         // Colapsamos cualquier evento a una simple señal "algo cambió":
         // no nos importa el detalle, re-verificaremos la carpeta entera.
@@ -80,6 +80,17 @@ impl FsWatcher {
             any = true;
         }
         any
+    }
+}
+
+/// La ruta con la que empiezan los eventos de `root`. Windows e inotify usan la
+/// que se les dio; FSEvents, en macOS, siempre la real. Si la carpeta se abría a
+/// través de un enlace (`/tmp` ya es uno), ningún evento parecía estar dentro de
+/// ella y las exclusiones no se aplicaban.
+fn reported_root(root: &Path) -> PathBuf {
+    match root.canonicalize() {
+        Ok(real) if cfg!(target_os = "macos") => real,
+        _ => root.to_path_buf(),
     }
 }
 
@@ -164,10 +175,21 @@ mod tests {
     use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind};
     use notify::{Error, Event, EventKind};
     use std::fs;
-    use std::path::PathBuf;
 
     fn event(kind: EventKind, path: PathBuf) -> notify::Result<Event> {
         Ok(Event::new(kind).add_path(path))
+    }
+
+    /// ¿Avisa el watcher antes de que pase `max`?
+    fn signalled_within(watcher: &FsWatcher, max: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < max {
+            if watcher.changed() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 
     #[test]
@@ -219,16 +241,7 @@ mod tests {
         let away = root.with_extension("away");
         let _ = fs::remove_dir_all(&away);
         let watcher = FsWatcher::start_with(&root, IgnoreSet::default(), Duration::from_millis(30), || {}).unwrap();
-        let signalled = || {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
-                if watcher.changed() {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            false
-        };
+        let signalled = || signalled_within(&watcher, Duration::from_secs(5));
         thread::sleep(Duration::from_millis(100));
         watcher.changed();
 
@@ -238,6 +251,26 @@ mod tests {
         watcher.changed();
         fs::rename(&away, &root).unwrap();
         assert!(signalled(), "the folder coming back went unnoticed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusions_apply_to_a_folder_opened_through_a_link() {
+        let real = temp_dir("watch_linked");
+        let link = real.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let watcher = FsWatcher::start(&link, IgnoreSet::default(), || {}).unwrap();
+
+        // macOS puede contar con retraso la creación de la propia carpeta: se
+        // espera a un segundo de calma para no confundirla con lo que sigue.
+        let second = Duration::from_secs(1);
+        assert!((0..10).any(|_| !signalled_within(&watcher, second)), "the folder never went quiet");
+
+        fs::write(link.join("app.log"), b"line").unwrap();
+        assert!(!signalled_within(&watcher, second), "an excluded file asked for a check");
+        fs::write(link.join("index.html"), b"page").unwrap();
+        assert!(signalled_within(&watcher, 5 * second), "a watched file went unnoticed");
     }
 
     #[test]

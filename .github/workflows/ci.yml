@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Solo lee el repositorio: compilar y probar no necesita más.
+permissions:
+  contents: read
+
+# Un push nuevo a una PR cancela la ejecución anterior, que ya no interesa. En
+# `main` el grupo es el commit: cada uno conserva su resultado.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # Que falle un sistema no debe ocultar qué pasa en los otros dos.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      # Las acciones van fijadas por commit: una etiqueta se puede mover.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup ya viene en las tres imágenes, pero su Rust puede ir por detrás
+      # del 1.95 que pide Cargo.toml.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      # Las PR leen la caché de `main` sin guardar la suya: así no se llena el
+      # espacio del repositorio con copias que solo sirven a una rama.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # En Ubuntu no hace falta instalar paquetes del sistema. Wayland, X11 y
+      # xkbcommon se cargan en tiempo de ejecución (`wayland-dlopen`, `x11-dl`,
+      # `xkbcommon-dl`), y rfd y notify-rust hablan D-Bus en Rust puro (`zbus`),
+      # sin GTK ni libdbus. Si una dependencia nueva los pide, van aquí.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+      # Ningún test abre una ventana ni manda notificaciones, así que se pasan
+      # todos aunque estas máquinas no tengan pantalla.
+      - run: cargo test --locked
