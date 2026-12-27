@@ -51,8 +51,8 @@ To open a folder straight away, use `cargo run --release -- <folder>`. The finis
 is `target/release/phosphor`, a single file you can copy anywhere.
 [BUILD_WINDOWS.md](BUILD_WINDOWS.md) covers native Windows builds (in Spanish).
 
-> Version 0.2 has been tested on Windows 11. The code also targets Linux and macOS, but
-> this version hasn't been tried there yet.
+> Version 0.2 has been tested on Windows 11. On Linux (Ubuntu) and macOS, CI builds it and
+> runs its tests, but the window itself hasn't been tried there yet.
 
 ## Using the app
 
