@@ -1326,14 +1326,20 @@ impl PhosphorApp {
             }
 
             let detail = ui.available_width() >= 720.0;
-            column_heads(ui, p, detail);
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                    for index in range {
-                        finding_row(ui, p, root, rows[index], index, detail);
-                    }
-                });
+            // La lista se queda dentro del borde y por encima de la curva de las
+            // esquinas: el difuminado con el que egui avisa de que hay más filas
+            // es un rectángulo opaco, y los taparía.
+            let inside = Margin { left: 1, right: 1, top: 0, bottom: 8 };
+            Frame::NONE.inner_margin(inside).show(ui, |ui| {
+                column_heads(ui, p, detail);
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                        for index in range {
+                            finding_row(ui, p, root, rows[index], index, detail);
+                        }
+                    });
+            });
         });
     }
 
