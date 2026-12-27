@@ -170,6 +170,18 @@ mod tests {
         Ok(Event::new(kind).add_path(path))
     }
 
+    /// ¿Avisa el watcher antes de que pase `max`?
+    fn signalled_within(watcher: &FsWatcher, max: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < max {
+            if watcher.changed() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     #[test]
     fn excluded_paths_do_not_wake_anyone() {
         let root = temp_dir("watch_excluded");
@@ -219,16 +231,7 @@ mod tests {
         let away = root.with_extension("away");
         let _ = fs::remove_dir_all(&away);
         let watcher = FsWatcher::start_with(&root, IgnoreSet::default(), Duration::from_millis(30), || {}).unwrap();
-        let signalled = || {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
-                if watcher.changed() {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            false
-        };
+        let signalled = || signalled_within(&watcher, Duration::from_secs(5));
         thread::sleep(Duration::from_millis(100));
         watcher.changed();
 
@@ -238,6 +241,26 @@ mod tests {
         watcher.changed();
         fs::rename(&away, &root).unwrap();
         assert!(signalled(), "the folder coming back went unnoticed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusions_apply_to_a_folder_opened_through_a_link() {
+        let real = temp_dir("watch_linked");
+        let link = real.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let watcher = FsWatcher::start(&link, IgnoreSet::default(), || {}).unwrap();
+
+        // macOS puede contar con retraso la creación de la propia carpeta: se
+        // espera a un segundo de calma para no confundirla con lo que sigue.
+        let second = Duration::from_secs(1);
+        assert!((0..10).any(|_| !signalled_within(&watcher, second)), "the folder never went quiet");
+
+        fs::write(link.join("app.log"), b"line").unwrap();
+        assert!(!signalled_within(&watcher, second), "an excluded file asked for a check");
+        fs::write(link.join("index.html"), b"page").unwrap();
+        assert!(signalled_within(&watcher, 5 * second), "a watched file went unnoticed");
     }
 
     #[test]
